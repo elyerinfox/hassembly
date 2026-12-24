@@ -32,8 +32,10 @@ def _app(app_file: str) -> App:
     if not path.is_file():
         raise UsageError(f"no app at {app_file}; pass --app path/to/app.py")
     App.current = None
-    before = set(sys.modules)
+    before, write_bytecode = set(sys.modules), sys.dont_write_bytecode
     sys.path.insert(0, str(path.parent))
+    # No __pycache__ in the user's folders, and no stale one when a file changes twice within a second.
+    sys.dont_write_bytecode = True
     try:
         runpy.run_path(str(path), run_name="__main__")
     except (ValueError, TypeError, AttributeError, PydanticUserError) as error:
@@ -43,6 +45,7 @@ def _app(app_file: str) -> App:
         raise UsageError(f"{lines[-1].filename}:{lines[-1].lineno}: {error}" if lines else str(error)) from error
     finally:
         sys.path.remove(str(path.parent))
+        sys.dont_write_bytecode = write_bytecode
         # Forget the app's own modules, so another app's `home` package is not mistaken for this one.
         for name in set(sys.modules) - before:
             if str(getattr(sys.modules[name], "__file__", None) or "").startswith(f"{path.parent}{os.sep}"):

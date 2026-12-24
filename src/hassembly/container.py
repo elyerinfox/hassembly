@@ -34,20 +34,26 @@ def _post(url: str, body: dict, *, form: bool = False) -> dict:
 def running(extra: Path | None = None, lines: str = "", *, version: str = VERSION) -> Iterator[tuple[str, str, str]]:
     """Yields its URL, a token and the container id. `extra` is copied into its configuration directory, and
     `lines` are added to configuration.yaml."""
-    config = Path(tempfile.mkdtemp(prefix="hassembly-", dir=Path.home()))
-    if extra:
-        shutil.copytree(extra, config, dirs_exist_ok=True)
-    (config / "configuration.yaml").write_text(CONFIGURATION + lines)
+    def docker(*args: str) -> str:
+        try:
+            return subprocess.run(["docker", *args], check=True, capture_output=True, text=True).stdout.strip()
+        except (OSError, subprocess.CalledProcessError) as error:
+            raise HassError(f"cannot run Home Assistant {version} in Docker: {getattr(error, 'stderr', None) or error}") from error
+
+    container = docker("create", "--rm", "-p", "127.0.0.1::8123", f"{IMAGE}:{version}")
     try:
-        container = subprocess.run(
-            ["docker", "run", "-d", "--rm", "-p", "127.0.0.1::8123", "-v", f"{config}:/config", f"{IMAGE}:{version}"],
-            check=True, capture_output=True, text=True).stdout.strip()
-    except (OSError, subprocess.CalledProcessError) as error:
-        shutil.rmtree(config, ignore_errors=True)
-        raise HassError(f"cannot start Home Assistant {version} in Docker: {getattr(error, 'stderr', None) or error}") from error
+        # Copied rather than mounted: the Docker daemon may not see our files, as on a CI runner that uses its own.
+        with tempfile.TemporaryDirectory() as config:
+            if extra:
+                shutil.copytree(extra, config, dirs_exist_ok=True)
+            (Path(config) / "configuration.yaml").write_text(CONFIGURATION + lines)
+            docker("cp", f"{config}/.", f"{container}:/config")
+        docker("start", container)
+    except BaseException:
+        subprocess.run(["docker", "rm", "-f", container], capture_output=True)
+        raise
     try:
-        port = subprocess.run(["docker", "port", container, "8123"], check=True, capture_output=True,
-                              text=True).stdout.strip().rsplit(":", 1)[1]
+        port = docker("port", container, "8123").splitlines()[0].rsplit(":", 1)[1]
         url = f"http://127.0.0.1:{port}"
         deadline = time.monotonic() + 180
         while True:
@@ -71,4 +77,3 @@ def running(extra: Path | None = None, lines: str = "", *, version: str = VERSIO
         yield url, token, container
     finally:
         subprocess.run(["docker", "rm", "-f", container], capture_output=True)
-        shutil.rmtree(config, ignore_errors=True)

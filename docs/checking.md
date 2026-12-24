@@ -67,8 +67,8 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with: {python-version: "3.13"}
       - run: pip install git+https://github.com/elyerinfox/hassembly
       - run: hassembly synth --app automations/source/app.py -o .

@@ -44,6 +44,13 @@ def test_each_automation_goes_to_its_filepath(app, capsys):
     assert cli.main(["diff", "hass.out/automations"]) == 1
 
 
+def test_no_bytecode_is_left_in_the_users_folders(app, tmp_path, monkeypatch):
+    monkeypatch.setattr("sys.dont_write_bytecode", False)
+    app(One="automations/one.yaml")
+    assert cli.main(["synth"]) == 0
+    assert not list(tmp_path.rglob("__pycache__"))
+
+
 def test_subpackages_are_discovered(app, tmp_path):
     out = app()
     (tmp_path / "flat/rooms/den.py").write_text(MODULE.format(name="Den", filepath="automations/den.yaml"))
