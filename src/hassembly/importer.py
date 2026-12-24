@@ -1,4 +1,4 @@
-"""Reverse-engineer automations.yaml into Python (compare `cdk migrate`).
+"""Reverse-engineer automations.yaml into Python.
 
 Every generated expression is evaluated and compared with the YAML it came from.
 Whatever the typed API cannot express exactly is emitted as `raw({...})`, so the

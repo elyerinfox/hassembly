@@ -1,23 +1,12 @@
 # Hassembly
 
 Write Home Assistant automations in Python, synthesize one YAML file per automation, and check them against your live
-instance before they ship. Modelled on aws-cdk.
+instance before they ship.
 
 **Writing automations? Start with the [guide](docs/writing-automations.md).** The rules in short: one automation per Python
 file, as a subclass of `Automation` that names its own output `filepath`.
 
-| aws-cdk | hassembly |
-|---|---|
-| App | the same |
-| L1 `CfnBucket` | `RawAutomation`, `on.raw`, `when.raw`, `do.raw`, template strings |
-| L2 `Bucket` | `Automation`, `Light`, `Climate`, `ZhaRemote`, ... |
-| L3 patterns | an `Automation` subclass with fields of its own, reused by several automations |
-| `cdk synth`, `diff`, `ls` | `hassembly synth`, `diff`, `ls` |
-| `cdk migrate` | `hassembly import` |
-| `cdk.context.json` | `hass.context.json` (`hassembly context`) |
-| Aspects, cdk-nag suppressions | `app.add_aspect`, `suppress = {code: reason}` |
-
-There is no `deploy`: copying the files to Home Assistant and reloading automations is left to you.
+Hassembly only writes files: copying them to Home Assistant and reloading automations is left to you.
 
 ## Start
 
@@ -100,6 +89,9 @@ It only deletes or overwrites files that carry its own header. If nothing is wri
 left there is listed rather than deleted, because it could belong to someone else's app: delete it yourself.
 
 `synth --single-file automations.yaml` writes one file with all automations instead.
+
+To check or change every automation in one place, give the app an object with a `visit(automation)` method:
+`app.add_aspect(...)` runs it on each of them before anything is written.
 
 ## Reverse-engineer existing YAML
 

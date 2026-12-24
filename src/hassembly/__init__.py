@@ -1,4 +1,4 @@
-"""Home Assistant automations in Python, synthesized to YAML in the style of aws-cdk."""
+"""Home Assistant automations in Python, synthesized to YAML."""
 
 from .core import (
     UNSET, Action, App, Aspect, Automation, BaseAutomation, Condition, RawAutomation, Secret, SynthError, Trigger,
