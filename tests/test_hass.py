@@ -141,7 +141,7 @@ def test_example_against_a_house_it_does_not_match(server, monkeypatch, capsys):
     print(out)
     codes = {line.split("[")[1].split("]")[0] for line in out.splitlines() if "error [" in line}
     assert codes == {"unknown-entity", "unknown-device", "unknown-area", "unknown-action", "empty-target"}
-    assert "72 automations against Home Assistant 2026.12.3" in out
+    assert "72 automations checked against Home Assistant 2026.12.3" in out
 
 
 def test_context_then_offline(server, client, snapshot, tmp_path, monkeypatch, capsys):

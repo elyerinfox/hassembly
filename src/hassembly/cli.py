@@ -113,11 +113,11 @@ def check(args: argparse.Namespace) -> int:
         if args.offline:
             snapshot = Snapshot.load(Path(args.context))
             age = (time.time() - snapshot.taken_at) / 86400
-            basis = f"a snapshot of Home Assistant {snapshot.version}, {age:.1f} days old"
+            basis = f"against a snapshot of Home Assistant {snapshot.version}, {age:.1f} days old"
         if args.container:
             with container.running(version=args.container) as (url, token, _), Client(url, token) as client:
                 findings += validate(snapshot, items, client, empty=True)
-            basis += f", and an empty Home Assistant {args.container}"
+            basis += f", and against an empty Home Assistant {args.container}"
         else:
             findings += validate(snapshot, items)
     else:
@@ -126,13 +126,13 @@ def check(args: argparse.Namespace) -> int:
         with _client() as client:
             snapshot = Snapshot.fetch(client, device_ids(i.config for i in items))
             findings += validate(snapshot, items, client)
-        basis = f"Home Assistant {snapshot.version}"
+        basis = f"against Home Assistant {snapshot.version}"
     demoted = set(args.warn)
     levels = [("warning" if f.code in demoted else f.level, f) for f in findings]
     for level, finding in sorted(levels, key=lambda lf: lf[0]):
         print(str(finding).replace(f": {finding.level} [", f": {level} [", 1))
     errors, warnings = (sum(level == wanted for level, _ in levels) for wanted in ("error", "warning"))
-    print(f"{len(items)} automations against {basis}: {errors} errors, {warnings} warnings")
+    print(f"{len(items)} automations checked {basis}: {errors} errors, {warnings} warnings")
     return 1 if errors or (args.strict and warnings) else 0
 
 

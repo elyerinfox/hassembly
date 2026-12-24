@@ -58,10 +58,10 @@ def test_command(tmp_path, monkeypatch, capsys):
                                      "App().add(RawAutomation(id='1', filepath='a.yaml', config={'alias': 'A'}))\n")
     (tmp_path / "shared.yaml").write_text("- id: '1'\n  alias: Shared\n")
     assert cli.main(["validate", "--static"]) == 0
-    assert "without knowing your entities: 0 errors" in capsys.readouterr().out
+    assert "1 automations checked without knowing your entities: 0 errors" in capsys.readouterr().out
     assert cli.main(["validate", "--static", "--beside", "shared.yaml"]) == 1
     assert "duplicate-id" in capsys.readouterr().out
     assert cli.main(["validate", "--container"]) == 2
     (tmp_path / "hass.context.json").write_text(json.dumps({"schema": 1, **SNAPSHOT.model_dump()}))
     assert cli.main(["validate", "--offline"]) == 0
-    assert "a snapshot of Home Assistant test" in capsys.readouterr().out
+    assert "checked against a snapshot of Home Assistant test" in capsys.readouterr().out
