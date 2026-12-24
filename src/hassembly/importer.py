@@ -7,9 +7,12 @@ result is always faithful, just less pretty.
 
 from __future__ import annotations
 
+import datetime as dt
 import inspect
+import io
 import keyword
 import re
+import tokenize
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -18,7 +21,7 @@ import jinja2
 
 from . import actions, conditions, core, entities, expressions, triggers
 from .core import Secret, resolve
-from .parity import GROUPS, compare, is_template, normalize, parse, same_template, walk
+from .parity import CLOCKS, GROUPS, SPANS, compare, is_template, normalize, parse, same_template, span, walk
 from .pythonize import Pythonizer, Untranslatable
 from .yamlio import Tagged
 
@@ -124,6 +127,18 @@ def _readable(code: Code, pieces: list[str]) -> Code:
     if max(map(len, pieces)) > WIDTH:
         raise Untranslatable("a piece that cannot be split over lines is no easier to read than the template")
     return code
+
+
+def _timedelta(length: dt.timedelta) -> Code:
+    sign, length = (-1, -length) if length < dt.timedelta(0) else (1, length)
+    minutes, seconds = divmod(length // dt.timedelta(seconds=1), 60)
+    parts = {"hours": minutes // 60, "minutes": minutes % 60, "seconds": seconds}
+    if length.microseconds:
+        whole = length.microseconds % 1000 == 0
+        parts["milliseconds" if whole else "microseconds"] = length.microseconds // (1000 if whole else 1)
+    if not length:
+        return Code("timedelta(0)")
+    return call("timedelta", **{k: Code(str(sign * v)) for k, v in parts.items() if v})
 
 
 def _escape(text: str) -> str:
@@ -241,6 +256,7 @@ class Translator:
 
     def _scope(self) -> dict[str, Any]:
         return {**vars(entities), **self.names.objects, "on": triggers, "when": conditions, "do": actions, "ex": expressions,
+                "timedelta": dt.timedelta, "time": dt.time,
                 "Secret": Secret, "Tagged": Tagged, "Automation": core.Automation}
 
     def value(self, value: Any) -> Code:
@@ -259,6 +275,22 @@ class Translator:
         if isinstance(value, list):
             return listing([self.value(v) for v in value])
         return literal(value)
+
+    def field(self, key: str, value: Any) -> Code:
+        """The value of an option Home Assistant itself defines, where a span or time of day has a type of its own."""
+        if not self._pythonize:
+            return literal(value)
+        if key in SPANS and (length := span(value)) is not None:
+            return _timedelta(length)
+        if key in CLOCKS:
+            if isinstance(value, list):
+                return listing([self.field(key, v) for v in value])
+            if type(value) is str and re.fullmatch(r"([01]\d|2[0-3])(:[0-5]\d){2}", value):
+                hour, *rest = map(int, value.split(":"))
+                while rest and not rest[-1]:
+                    rest.pop()
+                return call("time", *(Code(str(n)) for n in (hour, *rest)))
+        return self.value(value)
 
     def _template(self, text: str) -> Code:
         body = parse(text).body
@@ -360,17 +392,19 @@ class Translator:
         return call(f"on.{kind}", *self._lead(n, lead), **self._rest(n))
 
     def _lead(self, n: dict, keys: list[str]) -> list[Code]:
-        return [self.entity(n.pop(k)) if k in ("entity_id", "zone") else self.value(n.pop(k)) for k in keys]
+        return [self.entity(n.pop(k)) if k in ("entity_id", "zone") else self.field(k, n.pop(k)) for k in keys]
 
-    def _rest(self, n: dict) -> dict[str, Code]:
+    def _rest(self, n: dict, *, data: bool = False) -> dict[str, Code]:
+        """Keyword arguments. `data` if they are the fields of an action, whose names are not Home Assistant's own."""
         if not all(isinstance(k, str) and k.isidentifier() for k in n):
             raise CannotExpress(n)
-        return {_py(k): literal(v) if k in ("alias", "id", "description") else self.value(v) for k, v in n.items()}
+        return {_py(k): literal(v) if k in ("alias", "id", "description") else self.value(v) if data else self.field(k, v)
+                for k, v in n.items()}
 
     def _purpose(self, module: str, kind: str, n: dict) -> Code:
         target = self.target(n.pop("target"))
         options = n.pop("options", {})
-        code = {_py(k): self.entity(v) if k == "zone" else self.value(v) for k, v in options.items()}
+        code = {_py(k): self.entity(v) if k == "zone" else self.field(k, v) for k, v in options.items()}
         return call(f"{module}.purpose", literal(kind), target, **code, **self._rest(n))
 
     # -- conditions
@@ -443,7 +477,7 @@ class Translator:
             value = n.pop("delay")
             if isinstance(value, dict):
                 return call("do.delay", **self._rest(value), **self._rest(n))
-            return call("do.delay", self.value(value), **self._rest(n))
+            return call("do.delay", self.field("delay", value), **self._rest(n))
         if "wait_for_trigger" in n:
             waits = n.pop("wait_for_trigger")
             return call("do.wait_for_trigger", *(self.trigger(t) for t in waits), **self._rest(n))
@@ -451,7 +485,7 @@ class Translator:
             if kind in n:
                 return call(f"do.{kind}", self.value(n.pop(kind)), **self._rest(n))
         if set(n) == {"variables"}:
-            return call("do.variables", **self._rest(n["variables"]))
+            return call("do.variables", **self._rest(n["variables"], data=True))
         if "device_id" in n and "type" in n:
             return call("do.device", Code(self.names.device(n.pop("device_id"))), **self._rest(n))
         raise CannotExpress(n)
@@ -472,7 +506,7 @@ class Translator:
                 named = {k: v for k, v in (data or {}).items() if k in known}
                 extra = {k: v for k, v in (data or {}).items() if k not in known}
                 args = [self.value(named.pop(k)) for k in required if k in named]
-                rest = self._rest(named)
+                rest = self._rest(named, data=True)
                 if extra or data == {}:
                     rest["data"] = self.value(extra)
                 code = call(f"{receiver.flat()}.{method}", *args, **rest, **self._rest(options))
@@ -484,7 +518,7 @@ class Translator:
                 pass
         if domain == "notify" and "target" not in n and isinstance(data, dict) and "message" in data:
             data = dict(data)
-            code = call("do.notify", literal(service), self.value(data.pop("message")), **self._rest(data), **self._rest(options))
+            code = call("do.notify", literal(service), self.value(data.pop("message")), **self._rest(data, data=True), **self._rest(options))
             if self._faithful(code, {"action": name, **n}):
                 return code
         rest = self._rest(options)
@@ -551,7 +585,9 @@ def _module(alias: str, code: Seq, filepath: str, names: Names, package: str) ->
     core_names = sorted(words & ({"Automation", "RawAutomation", "Secret", "Entity", "Tagged"}
                                  | {c.__name__ for c in entities.DOMAIN_CLASSES.values()}))
     modules = [f"{m} as {a}" for m, a in (("actions", "do"), ("conditions", "when"), ("expressions", "ex"), ("triggers", "on")) if a in words]
-    lines = [_import("hassembly", core_names + modules)]
+    datetimes = [n for n in ("time", "timedelta") if _calls(code.flat(), n)]
+    lines = [_import("datetime", datetimes), ""] if datetimes else []
+    lines.append(_import("hassembly", core_names + modules))
     if constants := sorted(words & set(names.objects)):
         lines += ["", _import(f"{package}.entities", constants)]
     items = [code.items[0], ("filepath=", literal(filepath)), *code.items[1:]]
@@ -562,11 +598,18 @@ def _module(alias: str, code: Seq, filepath: str, names: Names, package: str) ->
     return "\n".join(lines) + "\n"
 
 
-def _identifiers(code: str) -> set[str]:
-    import io
-    import tokenize
+def _tokens(code: str) -> list[tokenize.TokenInfo]:
+    return list(tokenize.generate_tokens(io.StringIO(code).readline))
 
-    return {t.string for t in tokenize.generate_tokens(io.StringIO(code).readline) if t.type == tokenize.NAME}
+
+def _identifiers(code: str) -> set[str]:
+    return {t.string for t in _tokens(code) if t.type == tokenize.NAME}
+
+
+def _calls(code: str, name: str) -> bool:
+    """Whether `name(` is called, as opposed to `on.name(` or `name=`."""
+    words = ["", *(t.string for t in _tokens(code))]
+    return any(b == name and c == "(" and a != "." for a, b, c in zip(words, words[1:], words[2:], strict=False))
 
 
 @dataclass

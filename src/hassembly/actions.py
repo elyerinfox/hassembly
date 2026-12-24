@@ -7,7 +7,7 @@ from typing import Any
 
 from .core import UNSET, Action, Condition, Trigger, checked, given
 from .entities import Device, target_of
-from .expressions import Template
+from .expressions import Span, Template
 
 Step = Action | Condition
 Steps = list[Step]
@@ -72,8 +72,8 @@ def repeat(*steps: Step, while_: Condition | list[Condition] = UNSET, until: Con
 
 
 @checked
-def delay(duration: Any = UNSET, *, alias: str = UNSET, enabled: bool | Template = UNSET, **parts: Any) -> Action:
-    """`do.delay("00:00:05")`, `do.delay(seconds=5)`, or a timedelta."""
+def delay(duration: Span = UNSET, *, alias: str = UNSET, enabled: bool | Template = UNSET, **parts: Any) -> Action:
+    """`do.delay(seconds=5)`, or a timedelta."""
     if (duration is UNSET) == (not parts):
         raise ValueError("delay takes either one duration or hours=/minutes=/seconds=/milliseconds=")
     if unknown := set(parts) - {"days", "hours", "minutes", "seconds", "milliseconds"}:
@@ -82,14 +82,14 @@ def delay(duration: Any = UNSET, *, alias: str = UNSET, enabled: bool | Template
 
 
 @checked
-def wait_for_trigger(*triggers: Trigger, timeout: Any = UNSET, continue_on_timeout: bool = UNSET, alias: str = UNSET,
+def wait_for_trigger(*triggers: Trigger, timeout: Span = UNSET, continue_on_timeout: bool = UNSET, alias: str = UNSET,
                      enabled: bool | Template = UNSET) -> Action:
     return Action({**given(alias=alias), "wait_for_trigger": list(triggers),
                    **given(timeout=timeout, continue_on_timeout=continue_on_timeout, enabled=enabled)})
 
 
 @checked
-def wait_template(template: Template, *, timeout: Any = UNSET, continue_on_timeout: bool = UNSET, alias: str = UNSET,
+def wait_template(template: Template, *, timeout: Span = UNSET, continue_on_timeout: bool = UNSET, alias: str = UNSET,
                   enabled: bool | Template = UNSET) -> Action:
     return Action({**given(alias=alias), "wait_template": template,
                    **given(timeout=timeout, continue_on_timeout=continue_on_timeout, enabled=enabled)})

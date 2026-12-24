@@ -15,7 +15,7 @@ from typing import Any
 
 from pydantic_core import core_schema
 
-from .core import Condition, Source, caller
+from .core import Condition, Secret, Source, caller
 
 # How tightly Jinja binds each construct; an operand that binds less tightly gets parentheses.
 _IF, _OR, _AND, _NOT, _COMPARE, _ADD, _MULTIPLY, _UNARY, _FILTER, _ATOM = range(10)
@@ -410,3 +410,5 @@ VARIABLES = frozenset({"trigger", "repeat", "this", "wait"})
 
 Template = str | Expr
 """Text for Home Assistant to render: a string, possibly with templates in it, or an expression."""
+Span = dt.timedelta | Template | int | float | Mapping[str, Any] | Secret
+"""How long: a `timedelta`. Also what Home Assistant itself takes, such as "00:03:00", seconds or an expression."""

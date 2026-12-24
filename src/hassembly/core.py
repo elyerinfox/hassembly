@@ -135,11 +135,10 @@ class Secret:
 
 
 def hms(value: dt.timedelta) -> str:
-    if value.microseconds:
-        raise SynthError("use a mapping with milliseconds= for sub-second durations")
-    total = int(value.total_seconds())
-    sign, total = ("-", -total) if total < 0 else ("", total)
-    return f"{sign}{total // 3600:02}:{total // 60 % 60:02}:{total % 60:02}"
+    sign, value = ("-", -value) if value < dt.timedelta(0) else ("", value)
+    total = value // dt.timedelta(seconds=1)
+    fraction = f".{value.microseconds:06}".rstrip("0") if value.microseconds else ""
+    return f"{sign}{total // 3600:02}:{total // 60 % 60:02}:{total % 60:02}{fraction}"
 
 
 Path_ = tuple[Any, ...]

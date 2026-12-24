@@ -1,4 +1,4 @@
-"""Triggers. Conventionally imported as `on`: `on.state(MOTION, to="on")`."""
+"""Triggers. Conventionally imported as `on`: `on.state(MOTION, to="on", for_=timedelta(minutes=3))`."""
 
 from __future__ import annotations
 
@@ -6,8 +6,8 @@ from collections.abc import Mapping
 from typing import Any
 
 from .core import UNSET, Trigger, checked, given
-from .entities import Device, Entity, target_of
-from .expressions import Template
+from .entities import Clock, Device, Entity, target_of
+from .expressions import Span, Template
 
 
 def _t(kind: str, body: Mapping[str, Any], **common: Any) -> Trigger:
@@ -16,7 +16,7 @@ def _t(kind: str, body: Mapping[str, Any], **common: Any) -> Trigger:
 
 @checked
 def state(entity: Entity | list[Entity], *, to: Any = UNSET, from_: Any = UNSET, not_to: Any = UNSET,
-          not_from: Any = UNSET, attribute: str = UNSET, for_: Any = UNSET, id: str = UNSET,
+          not_from: Any = UNSET, attribute: str = UNSET, for_: Span = UNSET, id: str = UNSET,
           enabled: bool | Template = UNSET, alias: str = UNSET) -> Trigger:
     return _t("state", {"entity_id": entity, **given(
         attribute=attribute, from_=from_, not_from=not_from, to=to, not_to=not_to, for_=for_)},
@@ -25,7 +25,7 @@ def state(entity: Entity | list[Entity], *, to: Any = UNSET, from_: Any = UNSET,
 
 @checked
 def numeric_state(entity: Entity | list[Entity], *, above: Any = UNSET, below: Any = UNSET, attribute: str = UNSET,
-                  value_template: Template = UNSET, for_: Any = UNSET, id: str = UNSET, enabled: bool | Template = UNSET,
+                  value_template: Template = UNSET, for_: Span = UNSET, id: str = UNSET, enabled: bool | Template = UNSET,
                   alias: str = UNSET) -> Trigger:
     if above is UNSET and below is UNSET:
         raise ValueError("numeric_state needs above= or below=")
@@ -35,7 +35,7 @@ def numeric_state(entity: Entity | list[Entity], *, above: Any = UNSET, below: A
 
 
 @checked
-def time(at: Any, *, weekday: Any = UNSET, id: str = UNSET, enabled: bool | Template = UNSET, alias: str = UNSET) -> Trigger:
+def time(at: Clock | list[Clock], *, weekday: Any = UNSET, id: str = UNSET, enabled: bool | Template = UNSET, alias: str = UNSET) -> Trigger:
     return _t("time", {"at": at, **given(weekday=weekday)}, id=id, enabled=enabled, alias=alias)
 
 
@@ -46,12 +46,12 @@ def time_pattern(*, hours: Any = UNSET, minutes: Any = UNSET, seconds: Any = UNS
 
 
 @checked
-def sun(event: str, *, offset: Any = UNSET, id: str = UNSET, enabled: bool | Template = UNSET, alias: str = UNSET) -> Trigger:
+def sun(event: str, *, offset: Span = UNSET, id: str = UNSET, enabled: bool | Template = UNSET, alias: str = UNSET) -> Trigger:
     return _t("sun", {"event": event, **given(offset=offset)}, id=id, enabled=enabled, alias=alias)
 
 
 @checked
-def template(value_template: Template, *, for_: Any = UNSET, id: str = UNSET, enabled: bool | Template = UNSET,
+def template(value_template: Template, *, for_: Span = UNSET, id: str = UNSET, enabled: bool | Template = UNSET,
              alias: str = UNSET) -> Trigger:
     return _t("template", {"value_template": value_template, **given(for_=for_)}, id=id, enabled=enabled, alias=alias)
 

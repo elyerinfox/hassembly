@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import copy
+import datetime as dt
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
@@ -122,9 +124,32 @@ def same_template(a: Any, b: Any) -> bool:
         return False
 
 
+SPANS = frozenset({"for", "delay", "timeout", "offset", "after_offset", "before_offset"})
+CLOCKS = frozenset({"at", "after", "before"})
+_SPAN = re.compile(r"([+-]?)(\d+):(\d\d):(\d\d(?:\.\d{1,6})?)")
+_UNITS = {"days", "hours", "minutes", "seconds", "milliseconds"}
+
+
+def span(value: Any) -> dt.timedelta | None:
+    """How long "00:03:00" or {"minutes": 3} is; None for anything else."""
+    if type(value) is str and (m := _SPAN.fullmatch(value)):
+        length = dt.timedelta(hours=int(m[2]), minutes=int(m[3]), microseconds=round(float(m[4]) * 1_000_000))
+        return -length if m[1] == "-" else length
+    if isinstance(value, dict) and value and value.keys() <= _UNITS and all(type(v) in (int, float) for v in value.values()):
+        return dt.timedelta(**value)
+    return None
+
+
+def _same_span(a: Any, b: Any, path: PathT) -> bool:
+    # In the data of an action these could be anyone's words, so only where Home Assistant itself reads a span.
+    if not path or path[-1] not in SPANS or {"data", "event_data", "variables"} & set(path):
+        return False
+    return span(a) is not None and span(a) == span(b)
+
+
 def respelled(expected: Any, actual: Any) -> int:
     """How many templates are spelled differently in two values that `compare` finds equal."""
-    if isinstance(expected, dict):
+    if isinstance(expected, dict) and isinstance(actual, dict) and expected.keys() == actual.keys():
         return sum(respelled(v, actual[k]) for k, v in expected.items())
     if isinstance(expected, list):
         return sum(map(respelled, expected, actual))
@@ -134,8 +159,11 @@ def respelled(expected: Any, actual: Any) -> int:
 def compare(expected: Any, actual: Any, path: PathT = ()) -> Iterator[str]:
     """Differences between two values. Types count (1, 1.0 and True differ), and so does
     list order. Mapping order is ignored except under `variables`, which HA evaluates in order.
-    Templates are equal if they parse to the same expression, whatever their spacing."""
+    Templates are equal if they parse to the same expression, whatever their spacing, and spans
+    if they are equally long: "00:03:00" and {"minutes": 3}."""
     where = ".".join(map(str, path)) or "(top)"
+    if _same_span(expected, actual, path):
+        return
     if type(expected) is not type(actual):
         yield f"{where}: expected {expected!r}, got {actual!r}"
     elif isinstance(expected, dict):
@@ -195,6 +223,6 @@ def compare_files(expected: list[dict], actual: list[dict], *, ordered: bool = T
         if changes := list(compare(left[id], right[id])):
             report.changed[id] = changes
         elif count := respelled(left[id], right[id]):
-            report.renamed["template spacing"] = report.renamed.get("template spacing", 0) + count
+            report.renamed["template or span"] = report.renamed.get("template or span", 0) + count
     report.reordered = ordered and [i for i in left if i in right] != [i for i in right if i in left]
     return report

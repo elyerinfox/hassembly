@@ -30,6 +30,8 @@ App().discover("home")
 
 ```python
 # home/hall_motion_light.py
+from datetime import timedelta
+
 from hassembly import Automation, actions as do, conditions as when, triggers as on
 
 from home.entities import LAMP, MOTION
@@ -41,7 +43,7 @@ class HallMotionLight(Automation):
     alias = "Hall motion light"
     triggers = [
         on.state(MOTION, to="on", id="motion"),
-        on.state(MOTION, to="off", for_="00:03:00", id="quiet"),
+        on.state(MOTION, to="off", for_=timedelta(minutes=3), id="quiet"),
     ]
     actions = [
         do.choose(
@@ -113,7 +115,7 @@ difference. The order of the automations themselves does not count. It is strict
 values, types, list order and the order of `variables`. It ignores mapping order elsewhere, and three renames that Home
 Assistant itself makes on load: `platform` to `trigger`, `service` to `action`, and singular top-level keys to plural.
 Templates count as equal if they parse to the same expression, so only spacing
-and redundant parentheses inside the braces may differ; `diff` says how many do. YAML comments and anchors are not preserved.
+and redundant parentheses inside the braces may differ; a span may be written `00:03:00` or `minutes: 3`. `diff` says how many differ like that. YAML comments and anchors are not preserved.
 
 ## Validate against Home Assistant
 

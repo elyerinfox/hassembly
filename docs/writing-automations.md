@@ -45,12 +45,16 @@ triggers stops `synth` with the file and line. Nothing is converted silently.
 
 ## Building blocks
 
-- `triggers as on`: `on.state(MOTION, to="on", for_="00:01:00")`, `on.time("07:00:00")`, `on.sun("sunset")`, ...
+- `triggers as on`: `on.state(MOTION, to="on", for_=timedelta(minutes=1))`, `on.time(time(7))`, `on.sun("sunset")`, ...
 - `conditions as when`: `when.state(LAMP, "off")`, `when.triggered_by("motion")`; combine with `&`, `|` and `~`
 - `expressions as ex`: values and tests that Home Assistant works out, see below
 - `actions as do`: `do.choose`, `do.if_`, `do.delay`, `do.notify`, and `do.action("domain.service", ...)` for the rest
 - entities: `LAMP.turn_on(...)`, `HEATER.set_hvac_mode("off")`; `Light.group(A, B)`, `Light.in_area("office")`
 - `Secret("name")` for `!secret name`
+
+Write how long as a `timedelta` and a time of day as a `time`, both from Python's `datetime`: `for_=timedelta(minutes=3)`,
+`when.time(after=time(22, 30), before=time(5))`, `on.sun("sunset", offset=timedelta(minutes=-30))`. Mixing the two up stops
+`synth`. An expression, or an entity that holds a time, works too.
 
 Python keywords get an underscore: `for_`, `from_`, `if_`. For anything missing, use `on.raw({...})`, `when.raw({...})`,
 `do.raw({...})`, or subclass `RawAutomation` and give the whole `config`.

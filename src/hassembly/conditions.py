@@ -1,4 +1,4 @@
-"""Conditions. Conventionally imported as `when`: `when.state(LAMP, "on") & when.time(after="22:00:00")`."""
+"""Conditions. Conventionally imported as `when`: `when.state(LAMP, "on") & when.time(after=time(22))`."""
 
 from __future__ import annotations
 
@@ -6,8 +6,8 @@ from collections.abc import Mapping
 from typing import Any
 
 from .core import UNSET, Condition, checked, given
-from .entities import Device, Entity, target_of
-from .expressions import Expr, Template, _logical
+from .entities import Clock, Device, Entity, target_of
+from .expressions import Expr, Span, Template, _logical
 
 
 def _c(kind: str, body: Mapping[str, Any], **common: Any) -> Condition:
@@ -15,7 +15,7 @@ def _c(kind: str, body: Mapping[str, Any], **common: Any) -> Condition:
 
 
 @checked
-def state(entity: Entity | list[Entity], state: Any, *, attribute: str = UNSET, for_: Any = UNSET,
+def state(entity: Entity | list[Entity], state: Any, *, attribute: str = UNSET, for_: Span = UNSET,
           match: str = UNSET, enabled: bool | Template = UNSET, alias: str = UNSET) -> Condition:
     return _c("state", {"entity_id": entity, **given(attribute=attribute), "state": state,
                         **given(for_=for_, match=match)}, enabled=enabled, alias=alias)
@@ -31,13 +31,13 @@ def numeric_state(entity: Entity | list[Entity], *, above: Any = UNSET, below: A
 
 
 @checked
-def time(*, after: Any = UNSET, before: Any = UNSET, weekday: Any = UNSET, enabled: bool | Template = UNSET,
+def time(*, after: Clock = UNSET, before: Clock = UNSET, weekday: Any = UNSET, enabled: bool | Template = UNSET,
          alias: str = UNSET) -> Condition:
     return _c("time", given(after=after, before=before, weekday=weekday), enabled=enabled, alias=alias)
 
 
 @checked
-def sun(*, after: str = UNSET, before: str = UNSET, after_offset: Any = UNSET, before_offset: Any = UNSET,
+def sun(*, after: str = UNSET, before: str = UNSET, after_offset: Span = UNSET, before_offset: Span = UNSET,
         enabled: bool | Template = UNSET, alias: str = UNSET) -> Condition:
     return _c("sun", given(after=after, before=before, after_offset=after_offset, before_offset=before_offset),
               enabled=enabled, alias=alias)

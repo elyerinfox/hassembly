@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import re
 from collections.abc import Mapping
 from typing import Any, ClassVar, Self, Unpack
@@ -9,7 +10,7 @@ from typing import Any, ClassVar, Self, Unpack
 from pydantic import BaseModel, ConfigDict
 from typing_extensions import TypedDict  # pydantic needs this one before Python 3.12
 
-from .core import UNSET, Action, checked, given
+from .core import UNSET, Action, Secret, checked, given
 from .expressions import Expr, Template, state_attr, states
 
 ENTITY_ID = re.compile(r"^[a-z0-9_]+\.[a-z0-9_]+$")
@@ -179,6 +180,10 @@ class Entity(BaseModel):
             options["data"] = {**given_fields, **(extra or {})}
         name = service if "." in service else f"{self.domain or self.entity_id.split('.')[0]}.{service}"
         return actions.action(name, target=self, **options)
+
+
+Clock = dt.time | Entity | Template | Mapping[str, Any] | Secret
+"""A time of day: a `time`, or an entity that holds one."""
 
 
 def target_of(value: Any) -> Any:
