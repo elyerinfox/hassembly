@@ -69,11 +69,17 @@ def test_links_lead_somewhere(document):
 
 
 def test_documented_options_exist(capsys):
-    text = "".join((ROOT / f).read_text() for f in ("README.md", "docs/checking.md", "docs/output.md", "docs/importing.md", "docs/writing-automations.md"))
+    text = "".join((ROOT / f).read_text() for f in ("README.md", "docs/checking.md", "docs/testing.md", "docs/output.md", "docs/importing.md", "docs/writing-automations.md"))
     helps = ""
-    for command in ("synth", "diff", "validate", "context", "ls", "import"):
+    for command in ("synth", "diff", "validate", "test", "context", "ls", "import"):
         with pytest.raises(SystemExit):
             cli.main([command, "--help"])
         helps += capsys.readouterr().out
     for option in set(re.findall(r"(?<![\w-])--[a-z][a-z-]+", text)) - {"--cached", "--exit-code"}:
         assert option in helps, option
+
+
+def test_testing_guide_shows_the_real_example():
+    shown = re.search(r"```python\n(.*?)```", (ROOT / "docs/testing.md").read_text(), flags=re.S)[1]
+    source = (ROOT / "examples/office/tests/test_desk_lamp.py").read_text()
+    assert all(line in source for line in shown.splitlines())

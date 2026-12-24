@@ -1,5 +1,7 @@
 # Checking automations
 
+This is about whether Home Assistant can run them. Whether they do what you want is what [tests](testing.md) are for.
+
 ## Against your Home Assistant
 
 Create a long-lived access token on your Home Assistant profile page, then:

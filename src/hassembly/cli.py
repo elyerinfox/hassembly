@@ -1,4 +1,4 @@
-"""hassembly: synth, diff, validate, context, ls, import."""
+"""hassembly: synth, diff, validate, test, context, ls, import."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from .core import INTERNAL, App, Drift, SynthError, Synthesized
 from .hass import Client, HassError, Snapshot
 from .importer import generate
 from .parity import compare_files
-from .validate import check_ids, device_ids, validate
+from .validate import Finding, check_ids, device_ids, validate
 
 
 class UsageError(Exception):
@@ -127,13 +127,42 @@ def check(args: argparse.Namespace) -> int:
             snapshot = Snapshot.fetch(client, device_ids(i.config for i in items))
             findings += validate(snapshot, items, client)
         basis = f"against Home Assistant {snapshot.version}"
+    return _report(findings, args, f"{len(items)} automations checked {basis}")
+
+
+def _report(findings: list[Finding], args: argparse.Namespace, summary: str) -> int:
     demoted = set(args.warn)
     levels = [("warning" if f.code in demoted else f.level, f) for f in findings]
     for level, finding in sorted(levels, key=lambda lf: lf[0]):
         print(str(finding).replace(f": {finding.level} [", f": {level} [", 1))
     errors, warnings = (sum(level == wanted for level, _ in levels) for wanted in ("error", "warning"))
-    print(f"{len(items)} automations checked {basis}: {errors} errors, {warnings} warnings")
+    print(f"{summary}: {errors} errors, {warnings} warnings")
     return 1 if errors or (args.strict and warnings) else 0
+
+
+def test(args: argparse.Namespace) -> int:
+    try:
+        from . import testing
+    except ModuleNotFoundError as error:
+        if error.name != "pytest":
+            raise
+        raise UsageError("tests need pytest: pip install pytest") from None
+    items = _app(args.app).synth()
+    app_folder = Path(args.app).resolve().parent
+    folder = Path(args.tests) if args.tests else app_folder / "tests"
+    if args.tests and not folder.is_dir():
+        raise UsageError(f"no directory {folder}")
+    command = [args.python] if args.python else ["docker", "run", "-i", "--rm", "--network", "none", "--entrypoint", "python3",
+                                                 f"{container.IMAGE}:{args.version}"]
+    write_bytecode, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        passed, findings = testing.run(items, folder, app_folder=app_folder, command=command, only=args.only)
+    finally:
+        sys.dont_write_bytecode = write_bytecode
+    if args.only:
+        print("only some tests were run, so what is untested was not checked")
+        return 0 if passed else 1
+    return max(_report(findings, args, f"{len(items)} automations checked for tests"), 0 if passed else 1)
 
 
 def context(args: argparse.Namespace) -> int:
@@ -200,6 +229,10 @@ def main(argv: list[str] | None = None) -> int:
             sub.add_argument("--app", default="app.py", help="Python file that creates the App (default: app.py)")
         return sub
 
+    def levels(sub: argparse.ArgumentParser) -> None:
+        sub.add_argument("--warn", action="append", default=[], metavar="CODE", help="treat this error code as a warning")
+        sub.add_argument("--strict", action="store_true", help="fail on warnings too")
+
     sub = command("synth", synth, "Write the YAML")
     sub.add_argument("-o", "--output", default="hass.out", help="directory the filepaths are relative to (default: hass.out)")
     sub.add_argument("--stdout", action="store_true", help="print instead of writing")
@@ -219,8 +252,14 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_argument("--beside", action="append", default=[], metavar="FILE",
                      help="other automations Home Assistant loads too; no id may be in both")
     sub.add_argument("--context", default="hass.context.json")
-    sub.add_argument("--warn", action="append", default=[], metavar="CODE", help="treat this error code as a warning")
-    sub.add_argument("--strict", action="store_true", help="fail on warnings too")
+    levels(sub)
+    sub = command("test", test, "Run the automations' tests in Home Assistant's own engine; exits 1 if one fails or an automation has none")
+    sub.add_argument("--tests", metavar="DIR", help="directory with the test_*.py files (default: tests, next to the app)")
+    sub.add_argument("-k", dest="only", metavar="EXPRESSION", help="run only tests whose name matches; untested automations are allowed")
+    engine = sub.add_mutually_exclusive_group()
+    engine.add_argument("--version", default=container.VERSION, help=f"Home Assistant to run in Docker (default: {container.VERSION})")
+    engine.add_argument("--python", metavar="PATH", help="instead of Docker, use this Python, which has the homeassistant package")
+    levels(sub)
     sub = command("context", context, "Save a snapshot of Home Assistant for offline validation")
     sub.add_argument("--context", default="hass.context.json")
     sub.add_argument("--used-only", action="store_true", help="leave out everything the app does not refer to, so it can be committed")

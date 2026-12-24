@@ -17,6 +17,6 @@ class HeaterGuard(Automation):
         (HEATER.state == "heat") | (HEATER_POWER.state.as_float(0) > 50),
     ]
     actions = [
+        do.notify("notify", f"The heater is {HEATER.state} at {ex.now().strftime('%H:%M')}, so I am turning it off."),
         HEATER.set_hvac_mode("off"),
-        do.notify("notify", f"The heater was {HEATER.state} at {ex.now().strftime('%H:%M')}, so I turned it off."),
     ]

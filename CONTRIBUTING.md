@@ -30,6 +30,7 @@ A few tests run against a real house's automations. Those are private and not in
 | `pythonize`, `importer` | the way back: Jinja and YAML to Python |
 | `parity` | whether two automations are the same |
 | `yamlio` | reading and writing the files, and noticing changes by others |
+| `testing`, `engine` | tests for automations: your side of it, and the side that runs inside Home Assistant |
 | `hass`, `validate`, `container` | talking to Home Assistant, the checks, and a disposable one in Docker |
 | `cli` | the commands |
 
