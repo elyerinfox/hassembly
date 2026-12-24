@@ -1,0 +1,533 @@
+"""Reverse-engineer automations.yaml into Python (compare `cdk migrate`).
+
+Every generated expression is evaluated and compared with the YAML it came from.
+Whatever the typed API cannot express exactly is emitted as `raw({...})`, so the
+result is always faithful, just less pretty.
+"""
+
+from __future__ import annotations
+
+import inspect
+import keyword
+import re
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Any
+
+from . import actions, conditions, core, entities, triggers
+from .core import Secret, resolve
+from .parity import GROUPS, compare, normalize, walk
+from .yamlio import Tagged
+
+WIDTH = 110
+
+
+# --- a tiny code model with a line-breaking printer -------------------------------------------
+
+@dataclass
+class Code:
+    text: str
+
+    def flat(self) -> str:
+        return self.text
+
+    def render(self, indent: int, used: int) -> str:
+        return self.text
+
+
+@dataclass
+class Text(Code):
+    """A string literal; long ones are split into adjacent literals."""
+
+    def flat(self) -> str:
+        return _quote(self.text)
+
+    def render(self, indent: int, used: int) -> str:
+        if used + len(self.flat()) <= WIDTH:
+            return self.flat()
+        room, pad = max(WIDTH - indent - 8, 40), " " * (indent + 4)
+        lines, line = [], ""
+        for word in re.findall(r"\s*\S+\s*?(?=\s|$)|\s+", self.text):
+            if line and len(_quote(line + word)) > room:
+                lines.append(line)
+                line = ""
+            line += word
+        lines.append(line)
+        # Break after the space rather than before it.
+        for i in range(1, len(lines)):
+            stripped = lines[i].lstrip(" ")
+            lines[i - 1] += " " * (len(lines[i]) - len(stripped))
+            lines[i] = stripped
+        assert "".join(lines) == self.text
+        return "(\n" + "".join(f"{pad}{_quote(p)}\n" for p in lines) + " " * indent + ")"
+
+
+@dataclass
+class Seq(Code):
+    """Anything bracketed: a call, list or dict. `text` is the opening, e.g. "do.if_("."""
+
+    items: list[tuple[str, Code]] = field(default_factory=list)
+    close: str = ")"
+
+    def flat(self) -> str:
+        return self.text + ", ".join(p + c.flat() for p, c in self.items) + self.close
+
+    def render(self, indent: int, used: int) -> str:
+        flat = self.flat()
+        if not self.items or used + len(flat) <= WIDTH:
+            return flat
+        pad = " " * (indent + 4)
+        if len(self.items) == 1 and isinstance(self.items[0][1], Text) and not self.items[0][0]:
+            # A lone long string needs no parentheses of its own.
+            text = self.items[0][1].render(indent, WIDTH)
+            return self.text + (text[1:-1] if text.startswith("(\n") else f"\n{pad}{text},\n{' ' * indent}") + self.close
+        body = "".join(f"{pad}{p}{c.render(indent + 4, indent + 5 + len(p))},\n" for p, c in self.items)
+        return f"{self.text}\n{body}{' ' * indent}{self.close}"
+
+
+def _quote(value: str) -> str:
+    out = repr(value)
+    if out[0] == "'" and '"' not in value:
+        out = '"' + out[1:-1].replace("\\'", "'") + '"'
+    return out
+
+
+def literal(value: Any) -> Code:
+    if isinstance(value, Tagged):
+        return Code(f"Tagged({value.tag!r}, {str(value)!r})")
+    if isinstance(value, Secret):
+        return Code(f"Secret({_quote(value.name)})")
+    if isinstance(value, str):
+        return Text(value)
+    if isinstance(value, dict):
+        return Seq("{", [(f"{literal(k).flat()}: ", literal(v)) for k, v in value.items()], "}")
+    if isinstance(value, list):
+        return Seq("[", [("", literal(v)) for v in value], "]")
+    return Code(repr(value))
+
+
+def call(name: str, *args: Code, **kwargs: Code) -> Seq:
+    return Seq(f"{name}(", [*(("", a) for a in args), *((f"{k}=", v) for k, v in kwargs.items())])
+
+
+def listing(items: list[Code]) -> Seq:
+    return Seq("[", [("", i) for i in items], "]")
+
+
+# --- names ------------------------------------------------------------------------------------
+
+def slug(text: str) -> str:
+    text = re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_") or "automation"
+    return f"_{text}" if text[0].isdigit() or keyword.iskeyword(text) else text
+
+
+class Names:
+    """Assigns a Python constant to every entity and device it meets."""
+
+    def __init__(self, device_names: Mapping[str, str]):
+        self.device_names = device_names
+        self.by_key: dict[tuple[str, str], str] = {}
+        self.objects: dict[str, Any] = {}
+
+    def _add(self, key: tuple[str, str], wanted: list[str], obj: Any) -> str:
+        if key not in self.by_key:
+            candidates = [*wanted, *(f"{wanted[-1]}_{n}" for n in range(2, 999))]
+            name = next(n for n in candidates if n not in self.objects)
+            self.by_key[key], self.objects[name] = name, obj
+        return self.by_key[key]
+
+    def entity(self, entity_id: str) -> str:
+        domain, object_id = entity_id.split(".")
+        cls = entities.DOMAIN_CLASSES.get(domain, entities.Entity)
+        plain, full = (slug(t).upper() for t in (object_id, f"{object_id}_{domain}"))
+        return self._add(("entity", entity_id), [plain, full], cls(entity_id))
+
+    def device(self, device_id: str, zha: bool = False) -> str:
+        label = self.device_names.get(device_id, "")
+        name = slug(label).upper() if label else f"DEVICE_{device_id[:8].upper()}"
+        cls = entities.ZhaRemote if zha else entities.Device
+        return self._add(("device", device_id), [name, f"{name}_DEVICE"], cls(device_id, label))
+
+    def module(self) -> str:
+        lines = ['"""Every entity and device the automations use."""', ""]
+        ordered = sorted(self.objects.items(), key=lambda kv: (type(kv[1]).__name__, kv[0]))
+        classes = sorted({type(o).__name__ for o in self.objects.values()})
+        lines += [_import("hassembly", classes), ""]
+        previous = None
+        for name, obj in ordered:
+            if type(obj) is not previous:
+                lines.append("")
+                previous = type(obj)
+            args = [obj.device_id, *([obj.name] if obj.name else [])] if isinstance(obj, entities.Device) else \
+                [obj.entity_id.split(".")[1] if obj.domain else obj.entity_id]
+            lines.append(f"{name} = {type(obj).__name__}({', '.join(map(_quote, args))})")
+        return "\n".join(lines) + "\n"
+
+
+def _import(module: str, names: list[str]) -> str:
+    flat = f"from {module} import {', '.join(names)}"
+    if len(flat) <= WIDTH:
+        return flat
+    return f"from {module} import (\n" + "".join(f"    {n},\n" for n in names) + ")"
+
+
+# --- translation ------------------------------------------------------------------------------
+
+class CannotExpress(Exception):
+    """The typed API has no exact form; use raw()."""
+
+
+def _kwargs(func: Callable) -> set[str]:
+    return {p.name for p in inspect.signature(func).parameters.values() if p.kind is p.KEYWORD_ONLY}
+
+
+def _py(key: str) -> str:
+    return f"{key}_" if keyword.iskeyword(key) else key
+
+
+class Translator:
+    def __init__(self, device_names: Mapping[str, str] | None = None):
+        self.names = Names(device_names or {})
+        self.raw: list[str] = []  # what fell back, for the import report
+        self._where = ""
+
+    # Evaluate generated code against the live namespace and insist on equality.
+    def _faithful(self, code: Code, original: Any) -> bool:
+        scope = {**vars(entities), **self.names.objects, "on": triggers, "when": conditions, "do": actions,
+                 "Secret": Secret, "Tagged": Tagged}
+        try:
+            value = resolve(eval(code.flat(), scope))  # noqa: S307 - code we just generated, all data is repr()'d
+        except (TypeError, ValueError, core.SynthError):
+            return False
+        return not list(compare(original, value))
+
+    def _checked(self, module: str, node: Any, build: Callable[[dict], Code]) -> Code:
+        if not isinstance(node, dict):
+            raise CannotExpress(repr(node))
+        try:
+            code = build(dict(node))
+            if self._faithful(code, node):
+                return code
+        except (CannotExpress, KeyError, TypeError, AttributeError):
+            pass
+        self.raw.append(f"{self._where}: {next(iter(node.items()), '')}")
+        return call(f"{module}.raw", literal(node))
+
+    def entity(self, value: Any) -> Code:
+        if isinstance(value, str) and entities.ENTITY_ID.match(value):
+            return Code(self.names.entity(value))
+        if isinstance(value, list) and value and all(isinstance(v, str) for v in value):
+            return listing([self.entity(v) for v in value])
+        if isinstance(value, str) and "{" in value:
+            return call("Entity.from_template", literal(value))
+        raise CannotExpress(value)
+
+    def target(self, target: Any, cls: str = "") -> Code:
+        """A target as an expression. With `cls`, one that has that entity class's methods."""
+        if not isinstance(target, dict) or len(target) != 1:
+            raise CannotExpress(target)
+        [(kind, value)] = target.items()
+        if kind == "entity_id":
+            if isinstance(value, list) and value:
+                members = [self.entity(v) for v in value]
+                if not cls:
+                    return listing(members)
+                if not all(v.startswith(f"{getattr(entities, cls).domain}.") for v in value):
+                    raise CannotExpress(value)
+                return call(f"{cls}.group", *members)
+            if "{" in value:
+                return call(f"{cls or 'Entity'}.from_template", literal(value))
+            return self.entity(value)
+        if kind == "device_id" and isinstance(value, str):
+            device = Code(self.names.device(value))
+            return call(f"{cls}.on_device", device) if cls else device
+        if kind == "area_id" and isinstance(value, str):
+            return call(f"{cls or 'Entity'}.in_area", literal(value))
+        raise CannotExpress(target)
+
+    # -- triggers
+
+    def trigger(self, node: Any) -> Code:
+        return self._checked("on", node, self._trigger)
+
+    def _trigger(self, n: dict) -> Code:
+        kind = n.pop("trigger")
+        if "." in kind:
+            return self._purpose("on", kind, n)
+        if kind == "device":
+            zha = n.get("domain") == "zha"
+            device = Code(self.names.device(n.pop("device_id"), zha))
+            press = re.fullmatch(r"remote_button_(short|double|long)_press", n.get("type", ""))
+            if zha and press and "subtype" in n:
+                del n["domain"], n["type"]
+                return call(f"{device.text}.{press[1]}_press", literal(n.pop("subtype")), **self._rest(n))
+            return call("on.device", device, **self._rest(n))
+        lead = {"state": ["entity_id"], "numeric_state": ["entity_id"], "time": ["at"], "sun": ["event"],
+                "template": ["value_template"], "webhook": ["webhook_id"], "homeassistant": ["event"],
+                "event": ["event_type"], "mqtt": ["topic"], "zone": ["entity_id", "zone", "event"],
+                "time_pattern": []}[kind]
+        return call(f"on.{kind}", *self._lead(n, lead), **self._rest(n))
+
+    def _lead(self, n: dict, keys: list[str]) -> list[Code]:
+        return [self.entity(n.pop(k)) if k in ("entity_id", "zone") else literal(n.pop(k)) for k in keys]
+
+    def _rest(self, n: dict) -> dict[str, Code]:
+        if not all(isinstance(k, str) and k.isidentifier() for k in n):
+            raise CannotExpress(n)
+        return {_py(k): literal(v) for k, v in n.items()}
+
+    def _purpose(self, module: str, kind: str, n: dict) -> Code:
+        target = self.target(n.pop("target"))
+        options = n.pop("options", {})
+        code = {_py(k): self.entity(v) if k == "zone" else literal(v) for k, v in options.items()}
+        return call(f"{module}.purpose", literal(kind), target, **code, **self._rest(n))
+
+    # -- conditions
+
+    def condition(self, node: Any) -> Code:
+        return self._checked("when", node, self._condition)
+
+    def _condition(self, n: dict) -> Code:
+        kind = n.pop("condition")
+        if "." in kind:
+            return self._purpose("when", kind, n)
+        if kind in GROUPS:
+            parts = [self.condition(c) for c in n.pop("conditions")]
+            return call({"and": "when.all_of", "or": "when.any_of", "not": "when.none_of"}[kind], *parts, **self._rest(n))
+        if kind == "trigger":
+            return call("when.triggered_by", literal(n.pop("id")), **self._rest(n))
+        if kind == "device":
+            return call("when.device", Code(self.names.device(n.pop("device_id"))), **self._rest(n))
+        lead = {"state": ["entity_id", "state"], "numeric_state": ["entity_id"], "time": [], "sun": [],
+                "template": ["value_template"], "zone": ["entity_id", "zone"]}[kind]
+        return call(f"when.{kind}", *self._lead(n, lead), **self._rest(n))
+
+    # -- actions
+
+    def action(self, node: Any) -> Code:
+        if isinstance(node, dict) and "condition" in node:
+            return self.condition(node)
+        return self._checked("do", node, self._action)
+
+    def steps(self, value: Any) -> Code:
+        if not isinstance(value, list):
+            raise CannotExpress(value)
+        return listing([self.action(a) for a in value])
+
+    def _conditions(self, value: Any) -> Code:
+        if not isinstance(value, list):
+            raise CannotExpress(value)
+        items = [self.condition(c) for c in value]
+        return items[0] if len(items) == 1 else listing(items)
+
+    def _action(self, n: dict) -> Code:
+        if "action" in n:
+            return self._perform(n)
+        if "choose" in n:
+            cases = []
+            for case in n.pop("choose"):
+                case = dict(case)
+                when, then = self._conditions(case.pop("conditions")), self.steps(case.pop("sequence"))
+                cases.append(call("do.case", when, then, **self._rest(case)))
+            default = {"default": self.steps(n.pop("default"))} if "default" in n else {}
+            return call("do.choose", *cases, **default, **self._rest(n))
+        if "if" in n:
+            branches = [self._conditions(n.pop("if")), self.steps(n.pop("then"))]
+            if "else" in n:
+                branches.append(self.steps(n.pop("else")))
+            return call("do.if_", *branches, **self._rest(n))
+        for kind in ("parallel", "sequence"):
+            if kind in n:
+                return call(f"do.{kind}", *(self.action(a) for a in n.pop(kind)), **self._rest(n))
+        if "repeat" in n:
+            loop = dict(n.pop("repeat"))
+            steps = [self.action(a) for a in loop.pop("sequence")]
+            how = {_py(k): self._conditions(v) if k in ("while", "until") else literal(v) for k, v in loop.items()}
+            return call("do.repeat", *steps, **how, **self._rest(n))
+        if "delay" in n:
+            value = n.pop("delay")
+            if isinstance(value, dict):
+                return call("do.delay", **self._rest(value), **self._rest(n))
+            return call("do.delay", literal(value), **self._rest(n))
+        if "wait_for_trigger" in n:
+            waits = n.pop("wait_for_trigger")
+            return call("do.wait_for_trigger", *(self.trigger(t) for t in waits), **self._rest(n))
+        for kind in ("wait_template", "stop", "event"):
+            if kind in n:
+                return call(f"do.{kind}", literal(n.pop(kind)), **self._rest(n))
+        if set(n) == {"variables"}:
+            return call("do.variables", **self._rest(n["variables"]))
+        if "device_id" in n and "type" in n:
+            return call("do.device", Code(self.names.device(n.pop("device_id"))), **self._rest(n))
+        raise CannotExpress(n)
+
+    def _perform(self, n: dict) -> Code:
+        name = n.pop("action")
+        domain, _, service = name.partition(".")
+        data, options = n.get("data"), {k: v for k, v in n.items() if k not in ("target", "data")}
+        cls = entities.DOMAIN_CLASSES.get(domain)
+        method = {"set_volume": "set_volume"}.get(service, service)
+        if cls and "target" in n and callable(getattr(cls, method, None)) and method not in vars(entities.Entity):
+            func = getattr(cls, method)
+            try:
+                receiver = self.target(n["target"], cls.__name__)
+                required = [p.name for p in inspect.signature(func).parameters.values()
+                            if p.kind is p.POSITIONAL_OR_KEYWORD and p.name != "self"]
+                known = {*required, *_kwargs(func)}
+                named = {k: v for k, v in (data or {}).items() if k in known}
+                extra = {k: v for k, v in (data or {}).items() if k not in known}
+                args = [literal(named.pop(k)) for k in required if k in named]
+                rest = self._rest(named)
+                if extra or data == {}:
+                    rest["data"] = literal(extra)
+                code = call(f"{receiver.flat()}.{method}", *args, **rest, **self._rest(options))
+                if self._faithful(code, {"action": name, **n}):
+                    if len(receiver.flat()) > 70:
+                        raise CannotExpress  # a long target reads better as target=[...]
+                    return code
+            except CannotExpress:
+                pass
+        if domain == "notify" and "target" not in n and isinstance(data, dict) and "message" in data:
+            data = dict(data)
+            code = call("do.notify", literal(service), literal(data.pop("message")), **self._rest(data), **self._rest(options))
+            if self._faithful(code, {"action": name, **n}):
+                return code
+        rest = self._rest(options)
+        if "target" in n:
+            rest["target"] = self.target(n["target"])
+        if "data" in n:
+            rest["data"] = literal(data)
+        return call("do.action", literal(name), **{k: rest[k] for k in sorted(rest, key=lambda k: k not in ("target", "data"))})
+
+    # -- whole automations
+
+    def automation(self, config: dict[str, Any]) -> Code:
+        """An `Automation(...)` or `RawAutomation(...)` call; `_module` prints it as a class."""
+        normal, _ = normalize(config)
+        n = dict(normal)
+        id = n.pop("id")
+        self._where = str(id)
+        head: dict[str, Code] = {}
+        try:
+            if not isinstance(id, str) or "use_blueprint" in n:
+                raise CannotExpress(id)
+            head["alias"] = literal(n.pop("alias"))
+            if "description" in n:
+                head["description"] = literal(n.pop("description"))
+            for key, one in (("triggers", self.trigger), ("conditions", self.condition), ("actions", self.action)):
+                if key in n:
+                    value = n.pop(key)
+                    if not isinstance(value, list):
+                        raise CannotExpress(value)
+                    head[key] = listing([one(v) for v in value])
+            if unknown := set(n) - set(core.Automation.model_fields):
+                raise CannotExpress(unknown)
+            code = call("Automation", id=literal(id), **head, **self._rest(n))
+            if self._automation_faithful(code, normal):
+                return code
+        except (CannotExpress, KeyError):
+            pass
+        self.raw.append(f"{id}: whole automation")
+        body = {k: v for k, v in normal.items() if k != "id"}
+        return call("RawAutomation", id=literal(str(id)), config=literal(body))
+
+    def _automation_faithful(self, code: Code, normal: dict) -> bool:
+        scope = {**vars(entities), **self.names.objects, "on": triggers, "when": conditions, "do": actions,
+                 "Secret": Secret, "Tagged": Tagged, "Automation": core.Automation}
+        try:
+            built = eval(code.flat()[:-1] + ', filepath="check.yaml")', scope).synth().config  # noqa: S307 - as above
+        except (TypeError, ValueError, core.SynthError):
+            return False
+        return not list(compare(normal, built))
+
+
+def file_slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")[:80].rstrip("_")
+
+
+def _module(alias: str, code: Seq, filepath: str, names: Names, package: str) -> str:
+    """The Python file for one automation."""
+    # Look for names in code only, never inside string literals.
+    words = _identifiers(code.flat())
+    base = code.text.removesuffix("(")
+    # A digit cannot start a class name, and the class may not hide a name its own body uses.
+    cls = "".join(p.capitalize() for p in slug(alias).split("_") if p)
+    cls = f"Automation{cls}" if cls[0].isdigit() else cls
+    if cls in words or cls in names.objects or hasattr(core, cls) or hasattr(entities, cls) or keyword.iskeyword(cls):
+        cls = f"{cls}Automation"
+    core_names = sorted(words & ({"Automation", "RawAutomation", "Secret", "Entity", "Tagged"}
+                                 | {c.__name__ for c in entities.DOMAIN_CLASSES.values()}))
+    modules = [f"{m} as {a}" for m, a in (("actions", "do"), ("conditions", "when"), ("triggers", "on")) if a in words]
+    lines = [_import("hassembly", core_names + modules)]
+    if constants := sorted(words & set(names.objects)):
+        lines += ["", _import(f"{package}.entities", constants)]
+    items = [code.items[0], ("filepath=", literal(filepath)), *code.items[1:]]
+    lines += ["", "", f"class {cls}({base}):"]
+    for name, value in items:
+        head = f"{name.removesuffix('=')} = "
+        lines.append(f"    {head}{value.render(4, 4 + len(head))}")
+    return "\n".join(lines) + "\n"
+
+
+def _identifiers(code: str) -> set[str]:
+    import io
+    import tokenize
+
+    return {t.string for t in tokenize.generate_tokens(io.StringIO(code).readline) if t.type == tokenize.NAME}
+
+
+@dataclass
+class Generated:
+    files: dict[str, str]
+    raw: list[str]
+
+
+def generate(
+    configs: list[dict[str, Any]],
+    *,
+    package: str = "home",
+    groups: Mapping[str, list[str]] | None = None,
+    device_names: Mapping[str, str] | None = None,
+    directory: str = "automations",
+) -> Generated:
+    """Python source for `configs`: app.py plus a package with the entities and one file per automation.
+
+    `groups` maps a folder name to the automation ids that go in it, both in the package and under `directory`.
+    """
+    seen: set[str] = set()
+    for config in configs:
+        if "id" not in config:
+            raise ValueError(f"automation {config.get('alias', '?')!r} has no id; Home Assistant's UI needs one, add it first")
+        if (key := str(config["id"])) in seen:
+            raise ValueError(f"duplicate automation id {key!r}")
+        seen.add(key)
+    module_of = {id: slug(m) for m, ids in (groups or {}).items() for id in ids}
+    if unknown := set(module_of) - seen:
+        raise ValueError(f"groups name unknown automations: {', '.join(sorted(unknown))}")
+    if "entities" in module_of.values():
+        raise ValueError("a group cannot be called 'entities'")
+    translator = Translator(device_names)
+    # Register ZHA remotes first, so a device is typed the same wherever it is first used.
+    for config in configs:
+        for kind, _, node in walk(config):
+            if kind == "trigger" and node.get("domain") == "zha" and "device_id" in node:
+                translator.names.device(node["device_id"], zha=True)
+    coded: list[tuple[str, str, Seq, str]] = []
+    taken = {"entities", "secrets"}
+    for config in configs:
+        code = translator.automation(config)
+        id, group = str(config["id"]), module_of.get(str(config["id"]), "")
+        folder = f"{group}/" if group else ""
+        alias = str(config.get("alias") or id)
+        name = file_slug(alias) or file_slug(id) or "automation"
+        unique, n = name, 2
+        while f"{folder}{unique}" in taken or unique == "secrets":
+            unique, n = f"{name}_{n}", n + 1
+        taken.add(f"{folder}{unique}")
+        coded.append((f"{folder}{slug(unique)}", alias, code, f"{directory}/{folder}{unique}.yaml"))
+    files = {f"{package}/__init__.py": "", f"{package}/entities.py": translator.names.module()}
+    files |= {f"{package}/{g}/__init__.py": "" for g in module_of.values()}
+    for path, alias, code, filepath in coded:
+        files[f"{package}/{path}.py"] = _module(alias, code, filepath, translator.names, package)
+    files["app.py"] = f'from hassembly import App\n\nApp().discover("{package}")\n'
+    return Generated(files, translator.raw)

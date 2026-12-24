@@ -1,0 +1,220 @@
+"""hassembly: synth, diff, validate, context, ls, import."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import runpy
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+from pathlib import Path
+
+from pydantic.errors import PydanticUserError
+
+from . import yamlio
+from .core import INTERNAL, App, SynthError, Synthesized
+from .hass import Client, HassError, Snapshot
+from .importer import generate
+from .parity import compare_files
+from .validate import device_ids, validate
+
+
+class UsageError(Exception):
+    pass
+
+
+def _app(app_file: str) -> App:
+    path = Path(app_file).resolve()
+    if not path.is_file():
+        raise UsageError(f"no app at {app_file}; pass --app path/to/app.py")
+    App.current = None
+    before = set(sys.modules)
+    sys.path.insert(0, str(path.parent))
+    try:
+        runpy.run_path(str(path), run_name="__main__")
+    except (ValueError, TypeError, PydanticUserError) as error:
+        # The user's own line, not where inside the library the mistake was noticed.
+        lines = [f for f in traceback.extract_tb(error.__traceback__)
+                 if not f.filename.startswith((*INTERNAL, "<")) and Path(f.filename).is_relative_to(path.parent)]
+        raise UsageError(f"{lines[-1].filename}:{lines[-1].lineno}: {error}" if lines else str(error)) from error
+    finally:
+        sys.path.remove(str(path.parent))
+        # Forget the app's own modules, so another app's `home` package is not mistaken for this one.
+        for name in set(sys.modules) - before:
+            if str(getattr(sys.modules[name], "__file__", None) or "").startswith(f"{path.parent}{os.sep}"):
+                del sys.modules[name]
+    if App.current is None or not App.current.automations:
+        raise UsageError(f"{app_file} did not create an App with automations")
+    return App.current
+
+
+def _client() -> Client:
+    url, token = os.environ.get("HASS_URL"), os.environ.get("HASS_TOKEN")
+    if not url or not token:
+        raise UsageError("set HASS_URL and HASS_TOKEN (a long-lived access token from your Home Assistant profile page)")
+    return Client(url, token)
+
+
+def synth(args: argparse.Namespace) -> int:
+    items = _app(args.app).synth()
+    root = Path(args.output)
+    if args.stdout:
+        print(yamlio.dump([i.config for i in items]), end="")
+    elif args.single_file:
+        yamlio.write(root / args.single_file, yamlio.dump([i.config for i in items]))
+        print(f"{root / args.single_file}: {len(items)} automations")
+    else:
+        removed, others = yamlio.write_tree(root, {i.filepath: yamlio.dump(i.config) for i in items})
+        print(f"{root}/: {len(items)} automations, one file each")
+        for file in removed:
+            print(f"  removed {file}")
+        for file in others:
+            print(f"  not part of this app, left alone: {file}")
+    return 0
+
+
+def diff(args: argparse.Namespace) -> int:
+    ours = [i.config for i in _app(args.app).synth()]
+    report = compare_files(yamlio.load(args.against), yamlio.loads(yamlio.dump(ours)), ordered=False)
+    names = {str(c.get("id")): c.get("alias", "") for c in [*yamlio.load(args.against), *ours]}
+    for title, ids in (("removed", report.missing), ("added", report.extra)):
+        for id in ids:
+            print(f"{title}: {id} ({names.get(id, '')})")
+    for id, changes in report.changed.items():
+        print(f"changed: {id} ({names.get(id, '')})")
+        for change in changes:
+            print(f"    {change}")
+    if report.renamed:
+        print("spelling only (Home Assistant makes the same renames on load): "
+              + ", ".join(f"{k} x{n}" for k, n in report.renamed.items()))
+    if report.identical:
+        print(f"identical: {report.total} automations")
+    return 0 if report.identical else 1
+
+
+def check(args: argparse.Namespace) -> int:
+    if args.yaml:
+        items = [Synthesized(c, {}) for c in yamlio.load(args.yaml)]
+    else:
+        items = _app(args.app).synth()
+    if args.offline:
+        snapshot = Snapshot.load(Path(args.context))
+        age = (time.time() - snapshot.taken_at) / 86400
+        print(f"using {args.context}, taken {age:.1f} days ago (skips Home Assistant's own schema check)", file=sys.stderr)
+        findings = validate(snapshot, items)
+    else:
+        with _client() as client:
+            snapshot = Snapshot.fetch(client, device_ids(i.config for i in items))
+            findings = validate(snapshot, items, client)
+    demoted = set(args.warn)
+    levels = [("warning" if f.code in demoted else f.level, f) for f in findings]
+    for level, finding in sorted(levels, key=lambda lf: lf[0]):
+        print(str(finding).replace(f": {finding.level} [", f": {level} [", 1))
+    errors, warnings = (sum(level == wanted for level, _ in levels) for wanted in ("error", "warning"))
+    print(f"{len(items)} automations against Home Assistant {snapshot.version}: {errors} errors, {warnings} warnings")
+    return 1 if errors or (args.strict and warnings) else 0
+
+
+def context(args: argparse.Namespace) -> int:
+    ids: set[str] = set()
+    if Path(args.app).is_file():
+        ids = device_ids(i.config for i in _app(args.app).synth())
+    with _client() as client:
+        snapshot = Snapshot.fetch(client, ids)
+    snapshot.save(Path(args.context))
+    print(f"{args.context}: {len(snapshot.states)} entities, {len(snapshot.devices)} devices, Home Assistant {snapshot.version}")
+    return 0
+
+
+def ls(args: argparse.Namespace) -> int:
+    for item in _app(args.app).synth():
+        print(f"{item.filepath}\t{item.config['id']}\t{item.config.get('alias', '')}")
+    return 0
+
+
+def _prove(files: dict[str, str], configs: list[dict]) -> None:
+    """Run the generated app in a clean process and insist it reproduces the source."""
+    with tempfile.TemporaryDirectory() as temp:
+        for name, text in files.items():
+            yamlio.write(Path(temp) / name, text)
+        run = subprocess.run([sys.executable, "-m", "hassembly.cli", "synth", "--stdout"], cwd=temp,
+                             capture_output=True, text=True, encoding="utf-8", env={**os.environ, "PYTHONUTF8": "1"})
+    if run.returncode:
+        raise UsageError(f"the generated code does not run (a hassembly bug):\n{run.stderr}")
+    report = compare_files(configs, yamlio.loads(run.stdout), ordered=False)
+    if not report.identical:
+        raise UsageError(f"the generated code is not equivalent (a hassembly bug): {report}")
+
+
+def migrate(args: argparse.Namespace) -> int:
+    configs = yamlio.load(args.yaml)
+    read = lambda path: json.loads(Path(path).read_text(encoding="utf-8")) if path else {}  # noqa: E731
+    names = read(args.device_names)
+    if Path(args.context).is_file():
+        snapshot = Snapshot.load(Path(args.context))
+        names = {**{id: snapshot.device_name(id) for id in snapshot.devices}, **names}
+    result = generate(configs, package=args.package, groups=read(args.groups), device_names=names,
+                      directory=args.directory)
+    _prove(result.files, configs)
+    root = Path(args.output)
+    if existing := [f for f in result.files if (root / f).exists()]:
+        if not args.force:
+            raise UsageError(f"{root / existing[0]} exists; use --force to overwrite, or another -o")
+    for name, text in result.files.items():
+        yamlio.write(root / name, text)
+    print(f"{root}: {len(configs)} automations in {len(result.files)} files, verified identical")
+    for item in result.raw:
+        print(f"  kept as raw config: {item}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="hassembly", description=__doc__)
+    commands = parser.add_subparsers(required=True, metavar="command")
+
+    def command(name: str, run, help: str, *, app: bool = True) -> argparse.ArgumentParser:
+        sub = commands.add_parser(name, help=help, description=help)
+        sub.set_defaults(run=run)
+        if app:
+            sub.add_argument("--app", default="app.py", help="Python file that creates the App (default: app.py)")
+        return sub
+
+    sub = command("synth", synth, "Write the YAML")
+    sub.add_argument("-o", "--output", default="hass.out", help="directory the filepaths are relative to (default: hass.out)")
+    sub.add_argument("--stdout", action="store_true", help="print instead of writing")
+    sub.add_argument("--single-file", metavar="FILE", help="write all automations to this one file, ignoring their filepaths")
+    sub = command("diff", diff, "Compare with existing YAML; exits 1 if anything differs")
+    sub.add_argument("against", help="the automations.yaml, or directory of automations, to compare with")
+    sub = command("validate", check, "Check against a live Home Assistant (HASS_URL, HASS_TOKEN); never changes it")
+    sub.add_argument("--yaml", help="check this YAML file or directory instead of the app")
+    sub.add_argument("--offline", action="store_true", help="use the snapshot from `hassembly context`")
+    sub.add_argument("--context", default="hass.context.json")
+    sub.add_argument("--warn", action="append", default=[], metavar="CODE", help="treat this error code as a warning")
+    sub.add_argument("--strict", action="store_true", help="fail on warnings too")
+    sub = command("context", context, "Save a snapshot of Home Assistant for offline validation")
+    sub.add_argument("--context", default="hass.context.json")
+    command("ls", ls, "List each automation's filepath, id and alias")
+    sub = command("import", migrate, "Generate Python from existing automations", app=False)
+    sub.add_argument("yaml", help="automations.yaml, or a directory of automations")
+    sub.add_argument("--directory", default="automations", help="directory for the generated filepaths (default: automations)")
+    sub.add_argument("-o", "--output", default=".", help="where to write app.py and the package (default: here)")
+    sub.add_argument("--package", default="home", help="name of the generated package (default: home)")
+    sub.add_argument("--groups", help='JSON file: {"kitchen": ["automation id", ...], ...}, one folder per key')
+    sub.add_argument("--device-names", help='JSON file: {"device id": "Name", ...}')
+    sub.add_argument("--context", default="hass.context.json", help="snapshot to take device names from, if present")
+    sub.add_argument("--force", action="store_true", help="overwrite existing files")
+
+    args = parser.parse_args(argv)
+    try:
+        return args.run(args)
+    except (UsageError, HassError, SynthError, ValueError, yamlio.yaml.YAMLError, FileNotFoundError) as error:
+        print(f"hassembly: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

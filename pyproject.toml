@@ -1,0 +1,32 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "hassembly"
+version = "0.1.0"
+description = "Define Home Assistant automations in Python, synthesize them to YAML, validate against a live instance."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["pydantic>=2.11", "typing-extensions>=4.12", "pyyaml>=6", "jinja2>=3.1", "websockets>=13"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+hassembly = "hassembly.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/hassembly"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["hass: needs Docker; boots a real Home Assistant (run with -m hass)"]
+addopts = "-m 'not hass'"
+
+[tool.ruff]
+line-length = 130
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP"]
+ignore = ["E501"]

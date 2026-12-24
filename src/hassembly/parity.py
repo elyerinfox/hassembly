@@ -1,0 +1,163 @@
+"""Walking and strictly comparing automation configs."""
+
+from __future__ import annotations
+
+import copy
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from typing import Any
+
+PathT = tuple[Any, ...]
+GROUPS = ("and", "or", "not")
+_PLURAL = {"trigger": "triggers", "condition": "conditions", "action": "actions"}
+
+
+def _items(value: Any, path: PathT) -> Iterator[tuple[PathT, Any]]:
+    if isinstance(value, list):
+        for i, item in enumerate(value):
+            yield (*path, i), item
+    elif value is not None:
+        yield path, value
+
+
+def _triggers(value: Any, path: PathT) -> Iterator[tuple[str, PathT, dict]]:
+    for p, node in _items(value, path):
+        if isinstance(node, dict):
+            yield "trigger", p, node
+            if "triggers" in node:
+                yield from _triggers(node["triggers"], (*p, "triggers"))
+
+
+def _conditions(value: Any, path: PathT) -> Iterator[tuple[str, PathT, dict]]:
+    for p, node in _items(value, path):
+        if isinstance(node, dict):
+            yield "condition", p, node
+            for key in ("conditions", *GROUPS):
+                if key in node:
+                    yield from _conditions(node[key], (*p, key))
+
+
+def _actions(value: Any, path: PathT) -> Iterator[tuple[str, PathT, dict]]:
+    for p, node in _items(value, path):
+        if isinstance(node, list):
+            yield from _actions(node, p)
+        if not isinstance(node, dict):
+            continue
+        if "condition" in node or any(g in node for g in GROUPS):
+            yield from _conditions(node, p)
+            continue
+        yield "action", p, node
+        if "wait_for_trigger" in node:
+            yield from _triggers(node["wait_for_trigger"], (*p, "wait_for_trigger"))
+        if "if" in node:
+            yield from _conditions(node["if"], (*p, "if"))
+        for key in ("then", "else", "default", "parallel", "sequence"):
+            if key in node:
+                yield from _actions(node[key], (*p, key))
+        for cp, case in _items(node.get("choose"), (*p, "choose")):
+            yield from _conditions(case.get("conditions"), (*cp, "conditions"))
+            yield from _actions(case.get("sequence"), (*cp, "sequence"))
+        if isinstance(repeat := node.get("repeat"), dict):
+            rp = (*p, "repeat")
+            for key in ("while", "until"):
+                yield from _conditions(repeat.get(key), (*rp, key))
+            yield from _actions(repeat.get("sequence"), (*rp, "sequence"))
+
+
+def walk(config: dict[str, Any]) -> Iterator[tuple[str, PathT, dict]]:
+    """Every trigger, condition and action in an automation, as (kind, path, node)."""
+    for old, new in _PLURAL.items():
+        key = new if new in config else old
+        visit = {"trigger": _triggers, "condition": _conditions, "action": _actions}[old]
+        yield from visit(config.get(key), (key,))
+
+
+def normalize(config: dict[str, Any]) -> tuple[dict[str, Any], dict[str, int]]:
+    """Apply the key renames Home Assistant itself applies on load, and count them.
+
+    These are pure spelling: `platform:` -> `trigger:`, `service:` -> `action:`,
+    and singular top-level keys to plural. No value is ever touched.
+    """
+    out = copy.deepcopy(config)
+    renamed: dict[str, int] = {}
+
+    def rename(node: dict, old: str, new: str) -> None:
+        if old in node and new not in node:
+            items = [(new if k == old else k, v) for k, v in node.items()]
+            node.clear()
+            node.update(items)
+            renamed[f"{old} -> {new}"] = renamed.get(f"{old} -> {new}", 0) + 1
+
+    for old, new in _PLURAL.items():
+        rename(out, old, new)
+    for kind, _, node in list(walk(out)):
+        if kind == "trigger":
+            rename(node, "platform", "trigger")
+        elif kind == "action":
+            rename(node, "service", "action")
+    return out, renamed
+
+
+def compare(expected: Any, actual: Any, path: PathT = ()) -> Iterator[str]:
+    """Differences between two values. Types count (1, 1.0 and True differ), and so does
+    list order. Mapping order is ignored except under `variables`, which HA evaluates in order."""
+    where = ".".join(map(str, path)) or "(top)"
+    if type(expected) is not type(actual):
+        yield f"{where}: expected {expected!r}, got {actual!r}"
+    elif isinstance(expected, dict):
+        for key in expected.keys() - actual.keys():
+            yield f"{where}: missing {key}: {expected[key]!r}"
+        for key in actual.keys() - expected.keys():
+            yield f"{where}: unexpected {key}: {actual[key]!r}"
+        if path and path[-1] == "variables" and expected.keys() == actual.keys() and list(expected) != list(actual):
+            yield f"{where}: evaluation order changed from {list(expected)} to {list(actual)}"
+        for key in expected:
+            if key in actual:
+                yield from compare(expected[key], actual[key], (*path, key))
+    elif isinstance(expected, list):
+        if len(expected) != len(actual):
+            yield f"{where}: expected {len(expected)} items, got {len(actual)}"
+        for i, (a, b) in enumerate(zip(expected, actual, strict=False)):  # lengths are reported above
+            yield from compare(a, b, (*path, i))
+    elif expected != actual or getattr(expected, "tag", None) != getattr(actual, "tag", None):
+        yield f"{where}: expected {expected!r}, got {actual!r}"
+
+
+@dataclass
+class Report:
+    missing: list[str] = field(default_factory=list)
+    extra: list[str] = field(default_factory=list)
+    changed: dict[str, list[str]] = field(default_factory=dict)
+    reordered: bool = False
+    renamed: dict[str, int] = field(default_factory=dict)
+    total: int = 0
+
+    @property
+    def identical(self) -> bool:
+        return not (self.missing or self.extra or self.changed or self.reordered)
+
+
+def compare_files(expected: list[dict], actual: list[dict], *, ordered: bool = True) -> Report:
+    """Compare automations by id. `ordered` also requires the same sequence."""
+    report = Report(total=len(expected))
+
+    def index(items: list[dict]) -> dict[str, dict]:
+        out = {}
+        for n, item in enumerate(items):
+            normal, renamed = normalize(item)
+            for key, count in renamed.items():
+                report.renamed[key] = report.renamed.get(key, 0) + count
+            name = str(item.get("id", f"(no id, #{n})"))
+            if name in out:
+                raise ValueError(f"duplicate automation id {name!r}")
+            out[name] = normal
+        return out
+
+    left, right = index(expected), index(actual)
+    report.missing = [i for i in left if i not in right]
+    report.extra = [i for i in right if i not in left]
+    for id in left.keys() & right.keys():
+        if changes := list(compare(left[id], right[id])):
+            report.changed[id] = changes
+    report.reordered = ordered and [i for i in left if i in right] != [i for i in right if i in left]
+    return report
