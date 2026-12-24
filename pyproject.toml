@@ -8,6 +8,8 @@ version = "0.1.0"
 description = "Define Home Assistant automations in Python, synthesize them to YAML, validate against a live instance."
 readme = "README.md"
 requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
 keywords = ["home-assistant", "home-automation", "yaml", "code-generation"]
 classifiers = [
     "Environment :: Console",

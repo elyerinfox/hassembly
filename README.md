@@ -85,3 +85,7 @@ All but `import` take `--app path/to/app.py` (default `app.py`). `hassembly COMM
 - [Checking automations](docs/checking.md): against your Home Assistant, or in a pull request
 - [Importing existing automations](docs/importing.md)
 - [Contributing](CONTRIBUTING.md)
+
+## License
+
+[MIT](LICENSE)
