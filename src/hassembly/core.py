@@ -192,6 +192,28 @@ def _annotated(namespace: dict[str, Any]) -> set[str]:
     return set(annotationlib.call_annotate_function(annotate, annotationlib.Format.FORWARDREF)) if annotate else set()
 
 
+class Startup(enum.Enum):
+    """Whether an automation is on after Home Assistant starts or loads it."""
+
+    LAST_STATE = None
+    """As it was before; on if it is new."""
+    ENABLED = True
+    """On, even if someone turned it off."""
+    DISABLED = False
+    """Off, even if someone turned it on."""
+
+
+class Drift(enum.Enum):
+    """What `synth` does when a file it wrote was changed by something else since."""
+
+    STOP = "stop"
+    """Write nothing at all, and show the difference."""
+    OVERWRITE = "overwrite"
+    """Replace the change with what Python says."""
+    KEEP = "keep"
+    """Leave the file as it is, and say so."""
+
+
 class BaseAutomation(BaseModel, metaclass=_Declarative):
     model_config = ConfigDict(strict=True, extra="forbid", validate_assignment=True)
     __declared__: ClassVar[dict[str, Any]]
@@ -203,6 +225,8 @@ class BaseAutomation(BaseModel, metaclass=_Declarative):
     """The YAML file to write, relative to the Home Assistant configuration directory."""
     suppress: dict[str, str] = Field(default_factory=dict)
     """Validation codes to silence on this automation, each with the reason why."""
+    on_drift: Drift = Drift.STOP
+    """What to do when its YAML file was changed by something other than `synth`."""
     _source: Source | None = PrivateAttr(None)
 
     def __init__(self, **values: Any):
@@ -236,7 +260,7 @@ class BaseAutomation(BaseModel, metaclass=_Declarative):
     def synth(self) -> Synthesized:
         sources: dict[Path_, Source] = {(): self.source} if self.source else {}
         config = resolve(self.to_config(), (), sources)
-        return Synthesized(config, sources, self.filepath, self.suppress)
+        return Synthesized(config, sources, self.filepath, self.suppress, self.on_drift)
 
 
 class RawAutomation(BaseAutomation):
@@ -264,7 +288,8 @@ class Automation(BaseAutomation):
     max_exceeded: str = UNSET
     variables: dict[str, Any] = UNSET
     trigger_variables: dict[str, Any] = UNSET
-    initial_state: bool | str = UNSET
+    startup: Startup = Startup.LAST_STATE
+    """Whether it is on after a restart."""
     trace: dict[str, Any] = UNSET
 
     def to_config(self) -> dict[str, Any]:
@@ -273,8 +298,11 @@ class Automation(BaseAutomation):
                 raise SynthError(f"{self.source}: {self.alias!r} has no {name}")
         if self.max is not UNSET and self.mode not in ("queued", "parallel"):
             raise SynthError(f"{self.source}: {self.alias!r}: max only applies to mode queued or parallel")
-        return {"id": self.id, **given(**{name: getattr(self, name) for name in Automation.model_fields
-                                          if name not in BaseAutomation.model_fields})}
+        config = {name: getattr(self, name) for name in Automation.model_fields if name not in BaseAutomation.model_fields}
+        startup = config.pop("startup")
+        if startup is not Startup.LAST_STATE:
+            config["initial_state"] = startup.value
+        return {"id": self.id, **given(**config)}
 
 
 class Aspect(Protocol):
@@ -360,6 +388,7 @@ class Synthesized:
     sources: dict[Path_, Source]
     filepath: str = ""
     suppressed: Mapping[str, str] | None = None
+    on_drift: Drift = Drift.STOP
 
     def source_of(self, path: Path_) -> Source | None:
         for end in range(len(path), -1, -1):

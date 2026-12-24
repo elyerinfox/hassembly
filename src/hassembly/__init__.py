@@ -1,7 +1,8 @@
 """Home Assistant automations in Python, synthesized to YAML."""
 
 from .core import (
-    UNSET, Action, App, Aspect, Automation, BaseAutomation, Condition, RawAutomation, Secret, SynthError, Trigger,
+    UNSET, Action, App, Aspect, Automation, BaseAutomation, Condition, Drift, RawAutomation, Secret, Startup, SynthError,
+    Trigger,
 )
 from .entities import (
     Area, AutomationEntity, BinarySensor, Button, Climate, Cover, Device, Entity, Event, Fan, InputBoolean,
@@ -13,7 +14,7 @@ from .yamlio import Tagged
 
 __all__ = [
     "UNSET", "Action", "App", "Area", "Aspect", "Automation", "AutomationEntity", "BaseAutomation", "BinarySensor",
-    "Button", "Climate", "Condition", "Cover", "Device", "Entity", "Event", "Expr", "ExpressionError", "Fan", "InputBoolean",
+    "Button", "Climate", "Condition", "Cover", "Device", "Drift", "Entity", "Event", "Expr", "ExpressionError", "Fan", "InputBoolean",
     "InputDatetime", "InputNumber", "InputSelect", "Light", "Lock", "MediaPlayer", "Person", "RawAutomation", "Scene",
-    "Script", "Secret", "Sensor", "Switch", "SynthError", "Tagged", "Trigger", "Weather", "ZhaRemote", "Zone",
+    "Script", "Secret", "Sensor", "Startup", "Switch", "SynthError", "Tagged", "Trigger", "Weather", "ZhaRemote", "Zone",
 ]

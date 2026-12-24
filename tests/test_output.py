@@ -35,7 +35,8 @@ def app(tmp_path, monkeypatch):
 def test_each_automation_goes_to_its_filepath(app, capsys):
     out = app(One="automations/hall/one.yaml", Two="automations/two.yaml")
     assert cli.main(["synth"]) == 0
-    assert (out / "automations/hall/one.yaml").read_text() == yamlio.HEADER + "id: One\nalias: One\n"
+    header, record, body = (out / "automations/hall/one.yaml").read_text().split("\n", 2)
+    assert header + "\n" == yamlio.HEADER and record.startswith("# As written: ") and body == "id: One\nalias: One\n"
     assert cli.main(["diff", "hass.out/automations"]) == 0
     assert cli.main(["ls"]) == 0
     assert "automations/two.yaml\tTwo\tTwo" in capsys.readouterr().out

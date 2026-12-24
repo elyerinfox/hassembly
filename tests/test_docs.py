@@ -14,7 +14,7 @@ ROOT = Path(__file__).parent.parent
 @pytest.mark.parametrize(("document", "package", "entities", "expected"), [
     ("README.md", "home", "LAMP, MOTION = Light('hall'), BinarySensor('hall')", 1),
     ("docs/writing-automations.md", "office",
-     "DESK_LAMP, SHELF, OFFICE_MOTION = Light('desk'), Light('shelf'), BinarySensor('office')", 2),
+     "DESK_LAMP, SHELF, OFFICE_MOTION = Light('desk'), Light('shelf'), BinarySensor('office')", 3),
 ])
 def test_examples_work(document, package, entities, expected, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)

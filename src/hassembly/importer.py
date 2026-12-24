@@ -257,7 +257,7 @@ class Translator:
     def _scope(self) -> dict[str, Any]:
         return {**vars(entities), **self.names.objects, "on": triggers, "when": conditions, "do": actions, "ex": expressions,
                 "timedelta": dt.timedelta, "time": dt.time,
-                "Secret": Secret, "Tagged": Tagged, "Automation": core.Automation}
+                "Secret": Secret, "Tagged": Tagged, "Automation": core.Automation, "Startup": core.Startup}
 
     def value(self, value: Any) -> Code:
         """Like `literal`, but with templates as expressions and f-strings where that gives exactly the same template."""
@@ -549,9 +549,12 @@ class Translator:
                     if not isinstance(value, list):
                         raise CannotExpress(value)
                     head[key] = listing([one(v) for v in value])
+            startup = {}
+            if isinstance(n.get("initial_state"), bool):
+                startup["startup"] = Code(f"Startup.{core.Startup(n.pop('initial_state')).name}")
             if unknown := set(n) - set(core.Automation.model_fields):
                 raise CannotExpress(unknown)
-            code = call("Automation", id=literal(id), **head, **self._rest(n))
+            code = call("Automation", id=literal(id), **head, **self._rest(n), **startup)
             if self._automation_faithful(code, normal):
                 return code
         except (CannotExpress, KeyError):
@@ -582,7 +585,7 @@ def _module(alias: str, code: Seq, filepath: str, names: Names, package: str) ->
     cls = f"Automation{cls}" if cls[0].isdigit() else cls
     if cls in words or cls in names.objects or hasattr(core, cls) or hasattr(entities, cls) or keyword.iskeyword(cls):
         cls = f"{cls}Automation"
-    core_names = sorted(words & ({"Automation", "RawAutomation", "Secret", "Entity", "Tagged"}
+    core_names = sorted(words & ({"Automation", "RawAutomation", "Secret", "Startup", "Entity", "Tagged"}
                                  | {c.__name__ for c in entities.DOMAIN_CLASSES.values()}))
     modules = [f"{m} as {a}" for m, a in (("actions", "do"), ("conditions", "when"), ("expressions", "ex"), ("triggers", "on")) if a in words]
     datetimes = [n for n in ("time", "timedelta") if _calls(code.flat(), n)]

@@ -35,7 +35,8 @@ Name the Python file, the class and the YAML file after the alias, so that each 
 | `filepath` | yes | relative to the Home Assistant configuration directory, ends in `.yaml`, unique in the app |
 | `alias` | yes | the name shown in Home Assistant |
 | `triggers`, `actions` | yes | `[]` if there really are none |
-| `conditions`, `description`, `mode`, `max`, `max_exceeded`, `variables`, `trigger_variables`, `initial_state`, `trace` | no | left out of the YAML when not given |
+| `conditions`, `description`, `mode`, `max`, `max_exceeded`, `variables`, `trigger_variables`, `trace` | no | left out of the YAML when not given |
+| `startup`, `on_drift` | no | see [Lifecycle](#lifecycle) |
 | `suppress` | no | `{"entity-disabled": "off on purpose"}` silences a validation code; never written to the YAML |
 
 `filepath` must be in a directory that `configuration.yaml` loads, e.g. `automation: !include_dir_list automations/`.
@@ -100,6 +101,49 @@ text, with a number.
 
 A template with statements in it (`{% set %}`, `{% for %}`) has no expression form. Prefer `do.variables` and `ex.if_`; if that
 does not do, a template string still works anywhere: `when.template("{% set ... %}")`.
+
+## Lifecycle
+
+`startup` says whether an automation is on after a restart, `on_drift` what to do when someone changed its YAML file:
+
+```python
+# office/heater_guard.py
+from hassembly import Automation, Drift, Startup, triggers as on
+
+from entities import DESK_LAMP
+
+
+class HeaterGuard(Automation):
+    id = "office_heater_guard"
+    filepath = "automations/office/heater_guard.yaml"
+    alias = "Office heater guard"
+    startup = Startup.ENABLED
+    on_drift = Drift.OVERWRITE
+    triggers = [on.homeassistant("start")]
+    actions = [DESK_LAMP.turn_off()]
+```
+
+| `startup` | After Home Assistant starts, or loads the automation anew |
+|---|---|
+| `Startup.LAST_STATE` (default) | on or off as it was before; on if it is new |
+| `Startup.ENABLED` | on, even if someone turned it off |
+| `Startup.DISABLED` | off, even if someone turned it on |
+
+It can still be turned on and off in between. To switch off one trigger, condition or action, give that `enabled=False`.
+
+| `on_drift` | When the file is not as `synth` last wrote it, the next `synth` |
+|---|---|
+| `Drift.STOP` (default) | writes nothing at all, and shows the difference |
+| `Drift.OVERWRITE` | replaces the change with what Python says |
+| `Drift.KEEP` | leaves the file as it is, so changes in Python do not reach it either, and says so |
+
+`synth` notes a checksum in each file to notice this. Comments and layout do not count as a change, and neither does an edit
+that matches the Python. The policy also applies when the automation was removed or moved, so an edited file is not silently
+deleted. `synth --on-drift overwrite` (or `keep`, `stop`) decides for all of them, for that run.
+
+This is about the files. Whether someone turned the automation off in Home Assistant is not drift: that is what `startup` is for.
+
+What to do when an automation is triggered again while it still runs is `mode`, `max` and `max_exceeded`.
 
 ## Sharing behaviour
 

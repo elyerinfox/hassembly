@@ -16,7 +16,7 @@ from pathlib import Path
 from pydantic.errors import PydanticUserError
 
 from . import yamlio
-from .core import INTERNAL, App, SynthError, Synthesized
+from .core import INTERNAL, App, Drift, SynthError, Synthesized
 from .hass import Client, HassError, Snapshot
 from .importer import generate
 from .parity import compare_files
@@ -62,18 +62,21 @@ def _client() -> Client:
 def synth(args: argparse.Namespace) -> int:
     items = _app(args.app).synth()
     root = Path(args.output)
+    policy = Drift(args.on_drift) if args.on_drift else None
     if args.stdout:
         print(yamlio.dump([i.config for i in items]), end="")
     elif args.single_file:
-        yamlio.write(root / args.single_file, yamlio.dump([i.config for i in items]))
-        print(f"{root / args.single_file}: {len(items)} automations")
+        file = root / args.single_file
+        written = yamlio.write_single(file, items, on_drift=policy)
+        print(f"{file}: " + (f"{len(items)} automations" if written else "changed by something else, kept as it is"))
     else:
-        removed, others = yamlio.write_tree(root, {i.filepath: yamlio.dump(i.config) for i in items})
+        result = yamlio.write_tree(root, items, on_drift=policy)
         print(f"{root}/: {len(items)} automations, one file each")
-        for file in removed:
-            print(f"  removed {file}")
-        for file in others:
-            print(f"  not part of this app, left alone: {file}")
+        for what, files in (("changed by something else, overwritten:", result.overwritten),
+                            ("changed by something else, kept without the changes in Python:", result.kept),
+                            ("removed", result.removed), ("not part of this app, left alone:", result.others)):
+            for file in files:
+                print(f"  {what} {file}")
     return 0
 
 
@@ -187,6 +190,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_argument("-o", "--output", default="hass.out", help="directory the filepaths are relative to (default: hass.out)")
     sub.add_argument("--stdout", action="store_true", help="print instead of writing")
     sub.add_argument("--single-file", metavar="FILE", help="write all automations to this one file, ignoring their filepaths")
+    sub.add_argument("--on-drift", choices=[d.value for d in Drift],
+                     help="what to do with files something else changed since the last synth, instead of each automation's on_drift")
     sub = command("diff", diff, "Compare with existing YAML; exits 1 if anything differs")
     sub.add_argument("against", help="the automations.yaml, or directory of automations, to compare with")
     sub = command("validate", check, "Check against a live Home Assistant (HASS_URL, HASS_TOKEN); never changes it")

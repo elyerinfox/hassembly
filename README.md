@@ -90,6 +90,9 @@ When an automation is renamed or removed, the next `synth` deletes its old file 
 It only deletes or overwrites files that carry its own header. If nothing is written to a directory any more, what is
 left there is listed rather than deleted, because it could belong to someone else's app: delete it yourself.
 
+When a file was changed by something other than `synth`, the next `synth` stops and shows the difference. Each automation can
+choose to [overwrite or keep](docs/writing-automations.md#lifecycle) such changes instead.
+
 `synth --single-file automations.yaml` writes one file with all automations instead.
 
 To check or change every automation in one place, give the app an object with a `visit(automation)` method:

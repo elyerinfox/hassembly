@@ -2,13 +2,14 @@
 
 import datetime as dt
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
 
 import hass_server
 from hassembly import (
-    Automation, Climate, Entity, InputBoolean, InputNumber, Light, ZhaRemote, actions as do, cli,
+    Automation, Climate, Entity, InputBoolean, InputNumber, Light, Startup, ZhaRemote, actions as do, cli,
     conditions as when, expressions as ex, triggers as on, yamlio,
 )
 from hassembly.core import resolve
@@ -183,3 +184,38 @@ def test_home_assistant_evaluates_expressions(server):
         run(do.if_((BED.state == "off") | (target.state.as_float(0) >= 50), [PARTY.turn_on()]))
         states = Snapshot.fetch(client).states
         assert (states["input_number.target"]["state"], states["input_boolean.party_mode"]["state"]) == ("50.0", "on")
+
+
+def test_startup_policy_across_a_restart(tmp_path):
+    wanted = {"last_off": Startup.LAST_STATE, "last_on": Startup.LAST_STATE, "always_on": Startup.ENABLED,
+              "always_off": Startup.DISABLED}
+    yamlio.write_tree(tmp_path, [Automation(
+        id=id, filepath=f"automations/{id}.yaml", alias=id, triggers=[on.homeassistant("start")], actions=[], startup=startup,
+    ).synth() for id, startup in wanted.items()])
+    with hass_server.running(tmp_path, "automation: !include_dir_list automations/\n") as (url, token, _):
+        def on_now():
+            with Client(url, token) as client:
+                assert client.command("get_config")["state"] == "RUNNING"
+                states = Snapshot.fetch(client).states
+            return {id for id in wanted if states[f"automation.{id}"]["state"] == "on"}
+
+        assert on_now() == {"last_off", "last_on", "always_on"}
+        with Client(url, token) as client:
+            for id, service in (("last_off", "turn_off"), ("always_on", "turn_off"), ("always_off", "turn_on")):
+                client.command("call_service", domain="automation", service=service, target={"entity_id": f"automation.{id}"})
+        assert on_now() == {"last_on", "always_off"}
+        with Client(url, token) as client:
+            with pytest.raises(HassError):  # the connection goes down with it, maybe before it answers
+                client.command("call_service", domain="homeassistant", service="restart")
+                while True:
+                    client.command("get_config")
+                    time.sleep(0.5)
+        deadline = time.monotonic() + 90
+        while True:
+            try:
+                after = on_now()
+                break
+            except (HassError, AssertionError, KeyError):
+                assert time.monotonic() < deadline
+                time.sleep(1)
+        assert after == {"last_on", "always_on"}
