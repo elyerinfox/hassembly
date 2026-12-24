@@ -1,5 +1,6 @@
 """End to end against a real Home Assistant in Docker: `pytest -m hass`."""
 
+import datetime as dt
 import subprocess
 from pathlib import Path
 
@@ -8,8 +9,9 @@ import pytest
 import hass_server
 from hassembly import (
     Automation, Climate, Entity, InputBoolean, InputNumber, Light, ZhaRemote, actions as do, cli,
-    conditions as when, triggers as on, yamlio,
+    conditions as when, expressions as ex, triggers as on, yamlio,
 )
+from hassembly.core import resolve
 from hassembly.hass import Client, HassError, Snapshot
 from hassembly.validate import validate
 from house import EXAMPLE, needs_house
@@ -151,3 +153,33 @@ def test_validation_changes_nothing(client, snapshot):
     after = Snapshot.fetch(client).states
     assert before == {e: after[e]["state"] for e in before}
     assert Entity("light.bed_light").entity_id in after
+
+
+def test_home_assistant_evaluates_expressions(server):
+    """Last in this file, because it changes states."""
+    glow, target = BED.attr("brightness").as_int(0), InputNumber("target")
+    level = ex.min(round(glow / 255 * 100) + 10, 100)
+    checks = {
+        "text": (BED.state, "on"), "number": (level, 81), "round is whole": (round(glow / 255 * 100), 71),
+        "digits": (round(glow / 255 * 100, 1), 70.6), "default": (Entity("sensor.nope").state.as_float(7.5), 7.5),
+        "missing": (Entity("sensor.nope").attr("x").is_("none"), True), "in": (BED.state.in_("on", "off"), True),
+        "and not": ((BED.state == "on") & ~ex.is_state(PARTY, "on"), True), "or": ((BED.state == "off") | (glow > 200), False),
+        "if": (ex.if_(BED.state == "on", "yes", "no"), "yes"), "look up": (ex.literal({"on": 1, "off": 0})[BED.state], 1),
+        "time": ((ex.now() + dt.timedelta(days=1) > ex.now()) & (ex.today_at("00:00") <= ex.now()), True),
+        "clock": (ex.now().strftime("%Y") == ex.utcnow().year.filter("string"), True),
+        "sentence": (f"Bed is {BED.state} at {level}%", "Bed is on at 81%"),
+    }
+    with Client(server[0], server[1]) as client:
+        def run(*steps):
+            return client.command("execute_script", sequence=resolve([do.sequence(*steps)]))["response"]
+
+        run(BED.turn_on(brightness=180), PARTY.turn_off())
+        results = run(do.variables(result={k: v for k, (v, _) in checks.items()}), do.stop("", response_variable="result"))
+        assert {k: (v, type(v)) for k, v in results.items()} == {k: (v, type(v)) for k, (_, v) in checks.items()}
+
+        # As conditions and as an action's value: only the first may act.
+        run(BED.state == "on", target.set_value(ex.min(level, 50)))
+        run(BED.state == "off", target.set_value(1))
+        run(do.if_((BED.state == "off") | (target.state.as_float(0) >= 50), [PARTY.turn_on()]))
+        states = Snapshot.fetch(client).states
+        assert (states["input_number.target"]["state"], states["input_boolean.party_mode"]["state"]) == ("50.0", "on")

@@ -7,6 +7,7 @@ from typing import Any
 
 from .core import UNSET, Condition, checked, given
 from .entities import Device, Entity, target_of
+from .expressions import Expr, Template, _logical
 
 
 def _c(kind: str, body: Mapping[str, Any], **common: Any) -> Condition:
@@ -15,14 +16,14 @@ def _c(kind: str, body: Mapping[str, Any], **common: Any) -> Condition:
 
 @checked
 def state(entity: Entity | list[Entity], state: Any, *, attribute: str = UNSET, for_: Any = UNSET,
-          match: str = UNSET, enabled: bool | str = UNSET, alias: str = UNSET) -> Condition:
+          match: str = UNSET, enabled: bool | Template = UNSET, alias: str = UNSET) -> Condition:
     return _c("state", {"entity_id": entity, **given(attribute=attribute), "state": state,
                         **given(for_=for_, match=match)}, enabled=enabled, alias=alias)
 
 
 @checked
 def numeric_state(entity: Entity | list[Entity], *, above: Any = UNSET, below: Any = UNSET, attribute: str = UNSET,
-                  value_template: str = UNSET, enabled: bool | str = UNSET, alias: str = UNSET) -> Condition:
+                  value_template: Template = UNSET, enabled: bool | Template = UNSET, alias: str = UNSET) -> Condition:
     if above is UNSET and below is UNSET:
         raise ValueError("numeric_state needs above= or below=")
     return _c("numeric_state", {"entity_id": entity, **given(
@@ -30,42 +31,45 @@ def numeric_state(entity: Entity | list[Entity], *, above: Any = UNSET, below: A
 
 
 @checked
-def time(*, after: Any = UNSET, before: Any = UNSET, weekday: Any = UNSET, enabled: bool | str = UNSET,
+def time(*, after: Any = UNSET, before: Any = UNSET, weekday: Any = UNSET, enabled: bool | Template = UNSET,
          alias: str = UNSET) -> Condition:
     return _c("time", given(after=after, before=before, weekday=weekday), enabled=enabled, alias=alias)
 
 
 @checked
 def sun(*, after: str = UNSET, before: str = UNSET, after_offset: Any = UNSET, before_offset: Any = UNSET,
-        enabled: bool | str = UNSET, alias: str = UNSET) -> Condition:
+        enabled: bool | Template = UNSET, alias: str = UNSET) -> Condition:
     return _c("sun", given(after=after, before=before, after_offset=after_offset, before_offset=before_offset),
               enabled=enabled, alias=alias)
 
 
 @checked
-def template(value_template: str, *, enabled: bool | str = UNSET, alias: str = UNSET) -> Condition:
+def template(value_template: Template, *, enabled: bool | Template = UNSET, alias: str = UNSET) -> Condition:
+    """A template string or an expression. An expression needs this only to add `enabled` or `alias`."""
+    if isinstance(value_template, Expr):
+        _logical(value_template)
     return _c("template", {"value_template": value_template}, enabled=enabled, alias=alias)
 
 
 @checked
-def triggered_by(id: str | list[str], *, enabled: bool | str = UNSET, alias: str = UNSET) -> Condition:
+def triggered_by(id: str | list[str], *, enabled: bool | Template = UNSET, alias: str = UNSET) -> Condition:
     """True when the trigger with this `id` fired."""
     return _c("trigger", {"id": id}, enabled=enabled, alias=alias)
 
 
 @checked
-def zone(entity: Entity, zone: Entity, *, enabled: bool | str = UNSET, alias: str = UNSET) -> Condition:
+def zone(entity: Entity, zone: Entity, *, enabled: bool | Template = UNSET, alias: str = UNSET) -> Condition:
     return _c("zone", {"entity_id": entity, "zone": zone}, enabled=enabled, alias=alias)
 
 
 @checked
-def device(device: Device, *, domain: str, type: str, enabled: bool | str = UNSET, alias: str = UNSET,
+def device(device: Device, *, domain: str, type: str, enabled: bool | Template = UNSET, alias: str = UNSET,
            **extra: Any) -> Condition:
     return _c("device", {"device_id": device, "domain": domain, "type": type, **extra}, enabled=enabled, alias=alias)
 
 
 @checked
-def purpose(kind: str, target: Any, *, enabled: bool | str = UNSET, alias: str = UNSET, **options: Any) -> Condition:
+def purpose(kind: str, target: Any, *, enabled: bool | Template = UNSET, alias: str = UNSET, **options: Any) -> Condition:
     """Home Assistant's purpose-specific conditions: `when.purpose("media_player.is_playing", TV)`."""
     body: dict[str, Any] = {"target": target_of(target)}
     if options:
@@ -78,17 +82,17 @@ def _group(kind: str, conditions: tuple[Condition, ...], common: dict[str, Any])
 
 
 @checked
-def all_of(*conditions: Condition, enabled: bool | str = UNSET, alias: str = UNSET) -> Condition:
+def all_of(*conditions: Condition, enabled: bool | Template = UNSET, alias: str = UNSET) -> Condition:
     return _group("and", conditions, {"enabled": enabled, "alias": alias})
 
 
 @checked
-def any_of(*conditions: Condition, enabled: bool | str = UNSET, alias: str = UNSET) -> Condition:
+def any_of(*conditions: Condition, enabled: bool | Template = UNSET, alias: str = UNSET) -> Condition:
     return _group("or", conditions, {"enabled": enabled, "alias": alias})
 
 
 @checked
-def none_of(*conditions: Condition, enabled: bool | str = UNSET, alias: str = UNSET) -> Condition:
+def none_of(*conditions: Condition, enabled: bool | Template = UNSET, alias: str = UNSET) -> Condition:
     """Home Assistant's `not`: true when every listed condition is false."""
     return _group("not", conditions, {"enabled": enabled, "alias": alias})
 

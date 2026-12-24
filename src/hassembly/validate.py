@@ -19,10 +19,9 @@ from pydantic.dataclasses import dataclass
 from .core import Secret, Source, Synthesized
 from .entities import ENTITY_ID
 from .hass import Client, Snapshot
-from .parity import normalize, walk
+from .parity import is_template, normalize, parse, walk
 
 PathT = tuple[Any, ...]
-_JINJA = jinja2.Environment(extensions=["jinja2.ext.loopcontrols", "jinja2.ext.do"])  # noqa: S701 - parse only
 _REGISTRY_ID = re.compile(r"^[0-9a-f]{32}$")
 _NOT_READY = {"unavailable", "unknown"}
 _ON_OFF = {"on", "off"}
@@ -63,10 +62,6 @@ class Finding:
         where = str(self.source) if self.source else self.automation
         spot = ".".join(map(str, self.path))
         return f"{where}: {self.level} [{self.code}] {self.message}\n    in {self.automation!r}{f' at {spot}' if spot else ''}"
-
-
-def is_template(value: Any) -> bool:
-    return isinstance(value, str) and any(mark in value for mark in ("{{", "{%", "{#"))
 
 
 def _list(value: Any) -> list[Any]:
@@ -205,7 +200,7 @@ class Validator:
 
     def _template(self, text: str, path: PathT) -> None:
         try:
-            tree = _JINJA.parse(text)
+            tree = parse(text)
         except jinja2.TemplateSyntaxError as error:
             self.add("error", "template-syntax", f"template does not parse: {error.message}", path)
             return

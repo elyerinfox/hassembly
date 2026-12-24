@@ -7,6 +7,8 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
+import jinja2
+
 PathT = tuple[Any, ...]
 GROUPS = ("and", "or", "not")
 _PLURAL = {"trigger": "triggers", "condition": "conditions", "action": "actions"}
@@ -98,9 +100,41 @@ def normalize(config: dict[str, Any]) -> tuple[dict[str, Any], dict[str, int]]:
     return out, renamed
 
 
+_JINJA = jinja2.Environment(extensions=["jinja2.ext.loopcontrols", "jinja2.ext.do"])  # noqa: S701 - parse only
+
+
+def is_template(value: Any) -> bool:
+    return isinstance(value, str) and any(mark in value for mark in ("{{", "{%", "{#"))
+
+
+def parse(template: str) -> jinja2.nodes.Template:
+    """Parsed as Home Assistant does, which leaves out only spacing, comments and redundant parentheses."""
+    return _JINJA.parse(template)
+
+
+def same_template(a: Any, b: Any) -> bool:
+    """Whether two templates differ only in how they are spelled inside the braces."""
+    if type(a) is not str or type(b) is not str or not (is_template(a) and is_template(b)):
+        return False
+    try:
+        return repr(parse(a)) == repr(parse(b))  # repr, because Jinja's own == takes 1, 1.0 and true for the same
+    except jinja2.TemplateSyntaxError:
+        return False
+
+
+def respelled(expected: Any, actual: Any) -> int:
+    """How many templates are spelled differently in two values that `compare` finds equal."""
+    if isinstance(expected, dict):
+        return sum(respelled(v, actual[k]) for k, v in expected.items())
+    if isinstance(expected, list):
+        return sum(map(respelled, expected, actual))
+    return int(expected != actual)
+
+
 def compare(expected: Any, actual: Any, path: PathT = ()) -> Iterator[str]:
     """Differences between two values. Types count (1, 1.0 and True differ), and so does
-    list order. Mapping order is ignored except under `variables`, which HA evaluates in order."""
+    list order. Mapping order is ignored except under `variables`, which HA evaluates in order.
+    Templates are equal if they parse to the same expression, whatever their spacing."""
     where = ".".join(map(str, path)) or "(top)"
     if type(expected) is not type(actual):
         yield f"{where}: expected {expected!r}, got {actual!r}"
@@ -119,7 +153,8 @@ def compare(expected: Any, actual: Any, path: PathT = ()) -> Iterator[str]:
             yield f"{where}: expected {len(expected)} items, got {len(actual)}"
         for i, (a, b) in enumerate(zip(expected, actual, strict=False)):  # lengths are reported above
             yield from compare(a, b, (*path, i))
-    elif expected != actual or getattr(expected, "tag", None) != getattr(actual, "tag", None):
+    elif (expected != actual and not same_template(expected, actual)) or \
+            getattr(expected, "tag", None) != getattr(actual, "tag", None):
         yield f"{where}: expected {expected!r}, got {actual!r}"
 
 
@@ -159,5 +194,7 @@ def compare_files(expected: list[dict], actual: list[dict], *, ordered: bool = T
     for id in left.keys() & right.keys():
         if changes := list(compare(left[id], right[id])):
             report.changed[id] = changes
+        elif count := respelled(left[id], right[id]):
+            report.renamed["template spacing"] = report.renamed.get("template spacing", 0) + count
     report.reordered = ordered and [i for i in left if i in right] != [i for i in right if i in left]
     return report

@@ -10,9 +10,10 @@ from pydantic import BaseModel, ConfigDict
 from typing_extensions import TypedDict  # pydantic needs this one before Python 3.12
 
 from .core import UNSET, Action, checked, given
+from .expressions import Expr, Template, state_attr, states
 
 ENTITY_ID = re.compile(r"^[a-z0-9_]+\.[a-z0-9_]+$")
-Num = int | float | str  # str: a Jinja template
+Num = int | float | Template
 
 
 class ActionOptions(TypedDict, total=False):
@@ -22,7 +23,7 @@ class ActionOptions(TypedDict, total=False):
     """Extra fields without a named argument. `data={}` renders an explicit empty mapping."""
     metadata: Mapping[str, Any]
     continue_on_error: bool
-    enabled: bool | str
+    enabled: bool | Template
     alias: str
     response_variable: str
 
@@ -85,8 +86,8 @@ class Area(BaseModel):
 class Entity(BaseModel):
     """One entity, or via `group`/`on_device`/`in_area` several that are targeted together.
 
-    `str(entity)` is the entity id, so entities drop straight into templates:
-    f"{{{{ states('{LAMP}') }}}}".
+    `LAMP.state` and `LAMP.attr("brightness")` are expressions that Home Assistant evaluates (see `expressions`).
+    `str(entity)` is the entity id.
     """
 
     model_config = ConfigDict(strict=True, frozen=True)
@@ -128,9 +129,9 @@ class Entity(BaseModel):
         return cls(target={"area_id": area.area_id if isinstance(area, Area) else area})
 
     @classmethod
-    def from_template(cls, template: str) -> Self:
-        """An entity only known at run time, e.g. "{{ trigger.entity_id }}"."""
-        return cls(target={"entity_id": template})
+    def from_template(cls, template: Template) -> Self:
+        """An entity only known at run time, e.g. `Light.from_template(ex.trigger.entity_id)`."""
+        return cls(target={"entity_id": str(template)})
 
     @property
     def entity_id(self) -> str:
@@ -138,6 +139,15 @@ class Entity(BaseModel):
         if not isinstance(value, str):
             raise ValueError(f"{self!r} is not a single entity")
         return value
+
+    @property
+    def state(self) -> Expr:
+        """Its state when the automation runs. Always text: `POWER.state.as_float(0) > 50`."""
+        return states(self.entity_id)
+
+    def attr(self, name: str) -> Expr:
+        """One of its attributes when the automation runs, or none if it has no such attribute."""
+        return state_attr(self.entity_id, name)
 
     def __hass_value__(self) -> str | list[str]:
         if "entity_id" not in self.target:
@@ -235,7 +245,7 @@ class Light(Entity):
     def turn_on(self, *, brightness_pct: Num = UNSET, brightness: Num = UNSET, brightness_step_pct: Num = UNSET,
                 brightness_step: Num = UNSET, color_temp_kelvin: Num = UNSET, hs_color: Any = UNSET,
                 rgb_color: Any = UNSET, rgbw_color: Any = UNSET, rgbww_color: Any = UNSET, xy_color: Any = UNSET,
-                color_name: str = UNSET, white: Num = UNSET, effect: str = UNSET, flash: str = UNSET,
+                color_name: Template = UNSET, white: Num = UNSET, effect: Template = UNSET, flash: Template = UNSET,
                 transition: Num = UNSET, **o: Unpack[ActionOptions]) -> Action:
         return self.call("turn_on", _light_fields({
             "brightness_pct": brightness_pct, "brightness": brightness, "brightness_step_pct": brightness_step_pct,
@@ -244,12 +254,12 @@ class Light(Entity):
             "color_name": color_name, "white": white, "effect": effect, "flash": flash, "transition": transition}), **o)
 
     @checked
-    def turn_off(self, *, transition: Num = UNSET, flash: str = UNSET, **o: Unpack[ActionOptions]) -> Action:
+    def turn_off(self, *, transition: Num = UNSET, flash: Template = UNSET, **o: Unpack[ActionOptions]) -> Action:
         return self.call("turn_off", _light_fields({"transition": transition, "flash": flash}), **o)
 
     @checked
     def toggle(self, *, brightness_pct: Num = UNSET, color_temp_kelvin: Num = UNSET, hs_color: Any = UNSET,
-               rgb_color: Any = UNSET, effect: str = UNSET, transition: Num = UNSET,
+               rgb_color: Any = UNSET, effect: Template = UNSET, transition: Num = UNSET,
                **o: Unpack[ActionOptions]) -> Action:
         return self.call("toggle", _light_fields({
             "brightness_pct": brightness_pct, "color_temp_kelvin": color_temp_kelvin, "hs_color": hs_color,
@@ -260,21 +270,21 @@ class Climate(_Toggle):
     domain = "climate"
 
     @checked
-    def set_hvac_mode(self, hvac_mode: str, **o: Unpack[ActionOptions]) -> Action:
+    def set_hvac_mode(self, hvac_mode: Template, **o: Unpack[ActionOptions]) -> Action:
         return self.call("set_hvac_mode", {"hvac_mode": hvac_mode}, **o)
 
     @checked
     def set_temperature(self, temperature: Num = UNSET, *, target_temp_high: Num = UNSET, target_temp_low: Num = UNSET,
-                        hvac_mode: str = UNSET, **o: Unpack[ActionOptions]) -> Action:
+                        hvac_mode: Template = UNSET, **o: Unpack[ActionOptions]) -> Action:
         return self.call("set_temperature", {"temperature": temperature, "target_temp_high": target_temp_high,
                                              "target_temp_low": target_temp_low, "hvac_mode": hvac_mode}, **o)
 
     @checked
-    def set_preset_mode(self, preset_mode: str, **o: Unpack[ActionOptions]) -> Action:
+    def set_preset_mode(self, preset_mode: Template, **o: Unpack[ActionOptions]) -> Action:
         return self.call("set_preset_mode", {"preset_mode": preset_mode}, **o)
 
     @checked
-    def set_fan_mode(self, fan_mode: str, **o: Unpack[ActionOptions]) -> Action:
+    def set_fan_mode(self, fan_mode: Template, **o: Unpack[ActionOptions]) -> Action:
         return self.call("set_fan_mode", {"fan_mode": fan_mode}, **o)
 
 
@@ -330,7 +340,7 @@ class MediaPlayer(_Toggle):
         return self.call("volume_set", {"volume_level": volume_level}, **o)
 
     @checked
-    def select_source(self, source: str, **o: Unpack[ActionOptions]) -> Action:
+    def select_source(self, source: Template, **o: Unpack[ActionOptions]) -> Action:
         return self.call("select_source", {"source": source}, **o)
 
 
@@ -346,7 +356,7 @@ class InputSelect(Entity):
     domain = "input_select"
 
     @checked
-    def select_option(self, option: str, **o: Unpack[ActionOptions]) -> Action:
+    def select_option(self, option: Template, **o: Unpack[ActionOptions]) -> Action:
         return self.call("select_option", {"option": option}, **o)
 
 
@@ -354,7 +364,7 @@ class InputDatetime(Entity):
     domain = "input_datetime"
 
     @checked
-    def set_datetime(self, datetime: str = UNSET, *, date: str = UNSET, time: str = UNSET,
+    def set_datetime(self, datetime: Template = UNSET, *, date: Template = UNSET, time: Template = UNSET,
                      **o: Unpack[ActionOptions]) -> Action:
         return self.call("set_datetime", {"datetime": datetime, "date": date, "time": time}, **o)
 

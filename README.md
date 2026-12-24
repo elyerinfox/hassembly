@@ -9,7 +9,7 @@ file, as a subclass of `Automation` that names its own output `filepath`.
 | aws-cdk | hassembly |
 |---|---|
 | App | the same |
-| L1 `CfnBucket` | `RawAutomation`, `on.raw`, `when.raw`, `do.raw` |
+| L1 `CfnBucket` | `RawAutomation`, `on.raw`, `when.raw`, `do.raw`, template strings |
 | L2 `Bucket` | `Automation`, `Light`, `Climate`, `ZhaRemote`, ... |
 | L3 patterns | an `Automation` subclass with fields of its own, reused by several automations |
 | `cdk synth`, `diff`, `ls` | `hassembly synth`, `diff`, `ls` |
@@ -112,13 +112,16 @@ folders by room, `--device-names` names devices (both take small JSON files), an
 the generated filepaths point.
 
 Before writing anything, the importer runs the generated code and compares the result with your YAML. Anything the typed
-API cannot express exactly (blueprints, unusual triggers) is kept as `raw(...)` and listed.
+API cannot express exactly (blueprints, unusual triggers) is kept as `raw(...)` and listed. Templates become
+[Python expressions](docs/writing-automations.md#expressions-instead-of-templates); those with statements such as
+`{% set %}` stay strings.
 
 `hassembly diff automations.yaml` makes the same comparison at any time, against a file or a directory, and exits 1 on any
 difference. The order of the automations themselves does not count. It is strict about
 values, types, list order and the order of `variables`. It ignores mapping order elsewhere, and three renames that Home
 Assistant itself makes on load: `platform` to `trigger`, `service` to `action`, and singular top-level keys to plural.
-YAML comments and anchors are not preserved.
+Templates count as equal if they parse to the same expression, so only spacing
+and redundant parentheses inside the braces may differ; `diff` says how many do. YAML comments and anchors are not preserved.
 
 ## Validate against Home Assistant
 

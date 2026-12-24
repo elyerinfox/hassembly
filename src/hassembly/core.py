@@ -15,6 +15,7 @@ from typing import Any, ClassVar, Literal, Protocol, Self
 import pydantic
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, validate_call
 from pydantic.dataclasses import dataclass
+from pydantic_core import core_schema
 
 INTERNAL = (str(Path(__file__).parent), str(Path(pydantic.__file__).parent))
 # Strict: a value of the wrong type is an error, never silently converted into something else.
@@ -90,19 +91,32 @@ class Action(Fragment):
     pass
 
 
-class Condition(Fragment):
-    """Combine with `&`, `|` and `~`."""
+def _as_condition(value: Any) -> Any:
+    from .expressions import as_condition  # expressions are built on this module
 
-    def __and__(self, other: Condition) -> Condition:
+    return as_condition(value)
+
+
+class Condition(Fragment):
+    """Combine with `&`, `|` and `~`. An expression (`LAMP.state == "on"`) is accepted wherever a condition is."""
+
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source: Any, handler: Any) -> Any:
+        return core_schema.no_info_before_validator_function(_as_condition, handler(source))
+
+    def __and__(self, other: Any) -> Condition:
         return self._join("and", other)
 
-    def __or__(self, other: Condition) -> Condition:
+    def __or__(self, other: Any) -> Condition:
         return self._join("or", other)
 
     def __invert__(self) -> Condition:
         return Condition({"condition": "not", "conditions": [self]})
 
-    def _join(self, kind: str, other: Condition) -> Condition:
+    def _join(self, kind: str, other: Any) -> Condition:
+        other = _as_condition(other)
+        if not isinstance(other, Condition):
+            return NotImplemented
         parts: list[Condition] = []
         for side in (self, other):
             # Flatten a | b | c, but only pure groups (no alias/enabled to lose).

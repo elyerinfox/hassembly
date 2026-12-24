@@ -14,9 +14,12 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import actions, conditions, core, entities, triggers
+import jinja2
+
+from . import actions, conditions, core, entities, expressions, triggers
 from .core import Secret, resolve
-from .parity import GROUPS, compare, normalize, walk
+from .parity import GROUPS, compare, is_template, normalize, parse, same_template, walk
+from .pythonize import Pythonizer, Untranslatable
 from .yamlio import Tagged
 
 WIDTH = 110
@@ -83,6 +86,50 @@ class Seq(Code):
             return self.text + (text[1:-1] if text.startswith("(\n") else f"\n{pad}{text},\n{' ' * indent}") + self.close
         body = "".join(f"{pad}{p}{c.render(indent + 4, indent + 5 + len(p))},\n" for p, c in self.items)
         return f"{self.text}\n{body}{' ' * indent}{self.close}"
+
+
+@dataclass
+class Chain(Code):
+    """`a | b | c`; a long one gets a line for each part."""
+
+    parts: list[str]
+
+    def render(self, indent: int, used: int) -> str:
+        if used + len(self.text) <= WIDTH or len(self.parts) == 1:
+            return self.text
+        sign, pad = self.text[len(self.parts[0]):][:3], " " * (indent + 4)
+        return "(\n" + pad + f"\n{pad}{sign[1:]}".join(self.parts) + "\n" + " " * indent + ")"
+
+
+@dataclass
+class Format(Code):
+    """An f-string; a long one is split between words. `chunks` are pieces of its source that stay whole."""
+
+    chunks: list[str]
+
+    def render(self, indent: int, used: int) -> str:
+        if used + len(self.text) <= WIDTH:
+            return self.text
+        room, pad = max(WIDTH - indent - 8, 40), " " * (indent + 4)
+        lines = [""]
+        for chunk in self.chunks:
+            if lines[-1] and len(lines[-1] + chunk) + 3 > room:
+                lines.append("")
+            lines[-1] += chunk
+        # `{{` is only a brace in an f-string, so every line that has one needs the prefix.
+        return "(\n" + "".join(f'{pad}{"f" if "{" in p or "}" in p else ""}"{p}"\n' for p in lines) + " " * indent + ")"
+
+
+def _readable(code: Code, pieces: list[str]) -> Code:
+    if max(map(len, pieces)) > WIDTH:
+        raise Untranslatable("a piece that cannot be split over lines is no easier to read than the template")
+    return code
+
+
+def _escape(text: str) -> str:
+    """`text` as it is written between double quotes in an f-string."""
+    single = repr(text + '"')[1:-2]  # the added quote makes repr choose single quotes
+    return single.replace("\\'", "'").replace('"', '\\"').replace("{", "{{").replace("}", "}}")
 
 
 def _quote(value: str) -> str:
@@ -190,26 +237,70 @@ class Translator:
         self.names = Names(device_names or {})
         self.raw: list[str] = []  # what fell back, for the import report
         self._where = ""
+        self._pythonize = True
+
+    def _scope(self) -> dict[str, Any]:
+        return {**vars(entities), **self.names.objects, "on": triggers, "when": conditions, "do": actions, "ex": expressions,
+                "Secret": Secret, "Tagged": Tagged, "Automation": core.Automation}
+
+    def value(self, value: Any) -> Code:
+        """Like `literal`, but with templates as expressions and f-strings where that gives exactly the same template."""
+        if type(value) is str and self._pythonize and is_template(value):
+            before = dict(self.names.by_key), dict(self.names.objects)
+            try:
+                code = self._template(value)
+                if same_template(value, resolve(eval(code.flat(), self._scope()))):  # noqa: S307 - see _faithful
+                    return code
+            except (Untranslatable, jinja2.TemplateSyntaxError, TypeError, ValueError, AttributeError, SyntaxError, core.SynthError):
+                pass
+            self.names.by_key, self.names.objects = before
+        if isinstance(value, dict):
+            return Seq("{", [(f"{literal(k).flat()}: ", self.value(v)) for k, v in value.items()], "}")
+        if isinstance(value, list):
+            return listing([self.value(v) for v in value])
+        return literal(value)
+
+    def _template(self, text: str) -> Code:
+        body = parse(text).body
+        if len(body) != 1 or not isinstance(body[0], jinja2.nodes.Output):
+            raise Untranslatable("statements")
+        pieces = body[0].nodes
+        if len(pieces) == 1:
+            python = Pythonizer(self.names.entity, _quote)
+            return _readable(Chain(python.code(pieces[0]), python.parts(pieces[0])), python.parts(pieces[0]))
+        python, chunks = Pythonizer(self.names.entity, repr), []
+        for piece in pieces:
+            if isinstance(piece, jinja2.nodes.TemplateData):
+                chunks += [_escape(word) for word in re.findall(r"\S+\s*|\s+", piece.data)]
+            else:
+                code = python.code(piece)
+                if '"' in code or "\\" in code:  # not possible inside an f-string before Python 3.12
+                    raise Untranslatable("quotes")
+                chunks.append(f"{{{' ' if code.startswith('{') else ''}{code}}}")
+        return _readable(Format(f'f"{"".join(chunks)}"', chunks), chunks)
 
     # Evaluate generated code against the live namespace and insist on equality.
     def _faithful(self, code: Code, original: Any) -> bool:
-        scope = {**vars(entities), **self.names.objects, "on": triggers, "when": conditions, "do": actions,
-                 "Secret": Secret, "Tagged": Tagged}
         try:
-            value = resolve(eval(code.flat(), scope))  # noqa: S307 - code we just generated, all data is repr()'d
-        except (TypeError, ValueError, core.SynthError):
+            value = resolve(eval(code.flat(), self._scope()))  # noqa: S307 - code we just generated, all data is repr()'d
+        except (TypeError, ValueError, AttributeError, core.SynthError):
             return False
         return not list(compare(original, value))
 
     def _checked(self, module: str, node: Any, build: Callable[[dict], Code]) -> Code:
         if not isinstance(node, dict):
             raise CannotExpress(repr(node))
-        try:
-            code = build(dict(node))
-            if self._faithful(code, node):
-                return code
-        except (CannotExpress, KeyError, TypeError, AttributeError):
-            pass
+        fallbacks, pythonize = len(self.raw), self._pythonize
+        for self._pythonize in (True, False) if pythonize else (False,):  # a field may only take a string
+            del self.raw[fallbacks:]
+            try:
+                code = build(dict(node))
+                if self._faithful(code, node):
+                    return code
+            except (CannotExpress, KeyError, TypeError, AttributeError):
+                pass
+            finally:
+                self._pythonize = pythonize
         self.raw.append(f"{self._where}: {next(iter(node.items()), '')}")
         return call(f"{module}.raw", literal(node))
 
@@ -219,7 +310,7 @@ class Translator:
         if isinstance(value, list) and value and all(isinstance(v, str) for v in value):
             return listing([self.entity(v) for v in value])
         if isinstance(value, str) and "{" in value:
-            return call("Entity.from_template", literal(value))
+            return call("Entity.from_template", self.value(value))
         raise CannotExpress(value)
 
     def target(self, target: Any, cls: str = "") -> Code:
@@ -236,7 +327,7 @@ class Translator:
                     raise CannotExpress(value)
                 return call(f"{cls}.group", *members)
             if "{" in value:
-                return call(f"{cls or 'Entity'}.from_template", literal(value))
+                return call(f"{cls or 'Entity'}.from_template", self.value(value))
             return self.entity(value)
         if kind == "device_id" and isinstance(value, str):
             device = Code(self.names.device(value))
@@ -269,22 +360,26 @@ class Translator:
         return call(f"on.{kind}", *self._lead(n, lead), **self._rest(n))
 
     def _lead(self, n: dict, keys: list[str]) -> list[Code]:
-        return [self.entity(n.pop(k)) if k in ("entity_id", "zone") else literal(n.pop(k)) for k in keys]
+        return [self.entity(n.pop(k)) if k in ("entity_id", "zone") else self.value(n.pop(k)) for k in keys]
 
     def _rest(self, n: dict) -> dict[str, Code]:
         if not all(isinstance(k, str) and k.isidentifier() for k in n):
             raise CannotExpress(n)
-        return {_py(k): literal(v) for k, v in n.items()}
+        return {_py(k): literal(v) if k in ("alias", "id", "description") else self.value(v) for k, v in n.items()}
 
     def _purpose(self, module: str, kind: str, n: dict) -> Code:
         target = self.target(n.pop("target"))
         options = n.pop("options", {})
-        code = {_py(k): self.entity(v) if k == "zone" else literal(v) for k, v in options.items()}
+        code = {_py(k): self.entity(v) if k == "zone" else self.value(v) for k, v in options.items()}
         return call(f"{module}.purpose", literal(kind), target, **code, **self._rest(n))
 
     # -- conditions
 
     def condition(self, node: Any) -> Code:
+        if isinstance(node, dict) and set(node) == {"condition", "value_template"} and node["condition"] == "template":
+            code = self.value(node["value_template"])
+            if isinstance(code, Chain) and self._faithful(call("when.template", code), node):
+                return code  # an expression is a condition by itself
         return self._checked("when", node, self._condition)
 
     def _condition(self, n: dict) -> Code:
@@ -342,19 +437,19 @@ class Translator:
         if "repeat" in n:
             loop = dict(n.pop("repeat"))
             steps = [self.action(a) for a in loop.pop("sequence")]
-            how = {_py(k): self._conditions(v) if k in ("while", "until") else literal(v) for k, v in loop.items()}
+            how = {_py(k): self._conditions(v) if k in ("while", "until") else self.value(v) for k, v in loop.items()}
             return call("do.repeat", *steps, **how, **self._rest(n))
         if "delay" in n:
             value = n.pop("delay")
             if isinstance(value, dict):
                 return call("do.delay", **self._rest(value), **self._rest(n))
-            return call("do.delay", literal(value), **self._rest(n))
+            return call("do.delay", self.value(value), **self._rest(n))
         if "wait_for_trigger" in n:
             waits = n.pop("wait_for_trigger")
             return call("do.wait_for_trigger", *(self.trigger(t) for t in waits), **self._rest(n))
         for kind in ("wait_template", "stop", "event"):
             if kind in n:
-                return call(f"do.{kind}", literal(n.pop(kind)), **self._rest(n))
+                return call(f"do.{kind}", self.value(n.pop(kind)), **self._rest(n))
         if set(n) == {"variables"}:
             return call("do.variables", **self._rest(n["variables"]))
         if "device_id" in n and "type" in n:
@@ -376,10 +471,10 @@ class Translator:
                 known = {*required, *_kwargs(func)}
                 named = {k: v for k, v in (data or {}).items() if k in known}
                 extra = {k: v for k, v in (data or {}).items() if k not in known}
-                args = [literal(named.pop(k)) for k in required if k in named]
+                args = [self.value(named.pop(k)) for k in required if k in named]
                 rest = self._rest(named)
                 if extra or data == {}:
-                    rest["data"] = literal(extra)
+                    rest["data"] = self.value(extra)
                 code = call(f"{receiver.flat()}.{method}", *args, **rest, **self._rest(options))
                 if self._faithful(code, {"action": name, **n}):
                     if len(receiver.flat()) > 70:
@@ -389,14 +484,14 @@ class Translator:
                 pass
         if domain == "notify" and "target" not in n and isinstance(data, dict) and "message" in data:
             data = dict(data)
-            code = call("do.notify", literal(service), literal(data.pop("message")), **self._rest(data), **self._rest(options))
+            code = call("do.notify", literal(service), self.value(data.pop("message")), **self._rest(data), **self._rest(options))
             if self._faithful(code, {"action": name, **n}):
                 return code
         rest = self._rest(options)
         if "target" in n:
             rest["target"] = self.target(n["target"])
         if "data" in n:
-            rest["data"] = literal(data)
+            rest["data"] = self.value(data)
         return call("do.action", literal(name), **{k: rest[k] for k in sorted(rest, key=lambda k: k not in ("target", "data"))})
 
     # -- whole automations
@@ -432,10 +527,8 @@ class Translator:
         return call("RawAutomation", id=literal(str(id)), config=literal(body))
 
     def _automation_faithful(self, code: Code, normal: dict) -> bool:
-        scope = {**vars(entities), **self.names.objects, "on": triggers, "when": conditions, "do": actions,
-                 "Secret": Secret, "Tagged": Tagged, "Automation": core.Automation}
         try:
-            built = eval(code.flat()[:-1] + ', filepath="check.yaml")', scope).synth().config  # noqa: S307 - as above
+            built = eval(code.flat()[:-1] + ', filepath="check.yaml")', self._scope()).synth().config  # noqa: S307 - as above
         except (TypeError, ValueError, core.SynthError):
             return False
         return not list(compare(normal, built))
@@ -457,7 +550,7 @@ def _module(alias: str, code: Seq, filepath: str, names: Names, package: str) ->
         cls = f"{cls}Automation"
     core_names = sorted(words & ({"Automation", "RawAutomation", "Secret", "Entity", "Tagged"}
                                  | {c.__name__ for c in entities.DOMAIN_CLASSES.values()}))
-    modules = [f"{m} as {a}" for m, a in (("actions", "do"), ("conditions", "when"), ("triggers", "on")) if a in words]
+    modules = [f"{m} as {a}" for m, a in (("actions", "do"), ("conditions", "when"), ("expressions", "ex"), ("triggers", "on")) if a in words]
     lines = [_import("hassembly", core_names + modules)]
     if constants := sorted(words & set(names.objects)):
         lines += ["", _import(f"{package}.entities", constants)]

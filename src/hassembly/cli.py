@@ -36,7 +36,7 @@ def _app(app_file: str) -> App:
     sys.path.insert(0, str(path.parent))
     try:
         runpy.run_path(str(path), run_name="__main__")
-    except (ValueError, TypeError, PydanticUserError) as error:
+    except (ValueError, TypeError, AttributeError, PydanticUserError) as error:
         # The user's own line, not where inside the library the mistake was noticed.
         lines = [f for f in traceback.extract_tb(error.__traceback__)
                  if not f.filename.startswith((*INTERNAL, "<")) and Path(f.filename).is_relative_to(path.parent)]

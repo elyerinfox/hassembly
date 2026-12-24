@@ -5,7 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from hassembly import cli, yamlio
+from hassembly import Climate, Light, Sensor, actions as do, cli, yamlio
+from hassembly.core import Condition, resolve
 
 ROOT = Path(__file__).parent.parent
 
@@ -26,3 +27,21 @@ def test_examples_work(document, package, entities, expected, tmp_path, monkeypa
         (tmp_path / name).write_text(code)
     assert cli.main(["synth"]) == 0
     assert len(yamlio.yaml_files(tmp_path / "hass.out")) == expected
+
+
+def test_guide_expressions():
+    guide = (ROOT / "docs/writing-automations.md").read_text()
+    section = guide.split("## Expressions instead of templates")[1].split("\n## ")[0]
+    scope = {"HEATER": Climate("heater"), "POWER": Sensor("power"), "LAMP": Light("lamp"), "do": do}
+    exec(re.search(r"```python\n(.*?)```", section, flags=re.S)[1], scope)
+    assert resolve(Condition({"conditions": scope["conditions"]})) and resolve(scope["actions"])
+    scope |= {n: scope["ex"].var(n) for n in "abx"}
+    rows = [row.split(" | ")[1] for row in section.splitlines() if row.startswith("| ") and "`" in row]
+    snippets = [s for row in rows for s in re.findall(r"`([^`]+)`", row)]
+    checked = 0
+    for snippet in snippets:
+        if snippet.startswith(".") or "..." in snippet or "." not in snippet and "=" not in snippet or snippet.startswith("datetime"):
+            continue
+        assert "{{" in str(eval(snippet, scope)), snippet
+        checked += 1
+    assert checked >= 18

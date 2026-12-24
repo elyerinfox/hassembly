@@ -20,7 +20,7 @@ class DeskLamp(Automation):
     filepath = "automations/office/desk_lamp.yaml"
     alias = "Office desk lamp"
     triggers = [on.state(OFFICE_MOTION, to="on")]
-    conditions = [when.sun(after="sunset")]
+    conditions = [when.sun(after="sunset"), DESK_LAMP.state != "on"]
     actions = [DESK_LAMP.turn_on(brightness_pct=60)]
     mode = "restart"
 ```
@@ -47,6 +47,7 @@ triggers stops `synth` with the file and line. Nothing is converted silently.
 
 - `triggers as on`: `on.state(MOTION, to="on", for_="00:01:00")`, `on.time("07:00:00")`, `on.sun("sunset")`, ...
 - `conditions as when`: `when.state(LAMP, "off")`, `when.triggered_by("motion")`; combine with `&`, `|` and `~`
+- `expressions as ex`: values and tests that Home Assistant works out, see below
 - `actions as do`: `do.choose`, `do.if_`, `do.delay`, `do.notify`, and `do.action("domain.service", ...)` for the rest
 - entities: `LAMP.turn_on(...)`, `HEATER.set_hvac_mode("off")`; `Light.group(A, B)`, `Light.in_area("office")`
 - `Secret("name")` for `!secret name`
@@ -55,6 +56,46 @@ Python keywords get an underscore: `for_`, `from_`, `if_`. For anything missing,
 `do.raw({...})`, or subclass `RawAutomation` and give the whole `config`.
 
 Keep entities and devices in one shared `entities.py`, so that an entity id is written once.
+
+## Expressions instead of templates
+
+Write Python, not `"{{ ... }}"` strings. An expression is not worked out when you run `synth`; it is turned into the
+template that Home Assistant evaluates when the automation runs.
+
+```python
+from hassembly import expressions as ex
+
+conditions = [
+    HEATER.state.not_in("off", "unavailable") | (POWER.state.as_float(0) > 50),
+]
+actions = [
+    LAMP.turn_on(brightness_pct=ex.min(round(LAMP.attr("brightness").as_int(0) / 255 * 100) + 10, 100)),
+    do.notify("my_phone", f"Heater was {HEATER.state} at {ex.now().strftime('%H:%M')}, woken by {ex.trigger.id}"),
+]
+```
+
+An expression works as a condition, as a value in an action, and inside an f-string.
+
+| To get | Write |
+|---|---|
+| a state, always text | `LAMP.state == "on"` |
+| a state as a number, `0` while it is unavailable | `POWER.state.as_float(0)`, `.as_int(0)` |
+| an attribute | `LAMP.attr("brightness")` |
+| and, or, not | `(a == 1) & (b == 2)`, <code>(a == 1) &#124; (b == 2)</code>, `~(a == 1)` |
+| in, not in | `HEATER.state.in_("heat", "cool")`, `.not_in(...)`, `LAMP.attr("effect_list").contains("rainbow")` |
+| a choice | `ex.if_(LAMP.state == "on", 100, 20)`, `ex.literal({"day": 100, "night": 15})[ex.var("level")]` |
+| the smallest, the largest | `ex.min(a, b)`, `ex.max(a, b)` |
+| what woke the automation | `ex.trigger.id`, `ex.trigger.to_state.state` |
+| your own variables | `ex.var("level")`; also `ex.repeat`, `ex.this`, `ex.wait` |
+| the time | `ex.now()`, `ex.today_at("22:00")`, and `datetime.timedelta` to add or subtract |
+| any other Jinja filter, test or function | `x.filter("length")`, `x.is_("defined")`, `ex.call("range", 1, 5)` |
+
+Comparisons need parentheses around them next to `&` and `|`. Python does not let a library change what `and`, `or`, `not`,
+`in`, `if` and `a < x < b` do, so those stop `synth` and name what to write instead. So does comparing a state, which is
+text, with a number.
+
+A template with statements in it (`{% set %}`, `{% for %}`) has no expression form. Prefer `do.variables` and `ex.if_`; if that
+does not do, a template string still works anywhere: `when.template("{% set ... %}")`.
 
 ## Sharing behaviour
 
