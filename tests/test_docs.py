@@ -12,7 +12,6 @@ ROOT = Path(__file__).parent.parent
 
 
 @pytest.mark.parametrize(("document", "package", "entities", "expected"), [
-    ("README.md", "home", "LAMP, MOTION = Light('hall'), BinarySensor('hall')", 1),
     ("docs/writing-automations.md", "office",
      "DESK_LAMP, SHELF, OFFICE_MOTION = Light('desk'), Light('shelf'), BinarySensor('office')", 3),
 ])
@@ -45,3 +44,36 @@ def test_guide_expressions():
         assert "{{" in str(eval(snippet, scope)), snippet
         checked += 1
     assert checked >= 18
+
+
+def test_office_example(tmp_path, capsys):
+    app = str(ROOT / "examples/office/app.py")
+    assert cli.main(["synth", "--app", app, "-o", str(tmp_path)]) == 0
+    assert len(yamlio.load(tmp_path / "automations")) == 2
+    assert cli.main(["validate", "--static", "--strict", "--app", app]) == 0
+    readme = (ROOT / "README.md").read_text()
+    shown = re.search(r"```python\n(.*?)```", readme, flags=re.S)[1]
+    source = (ROOT / "examples/office/office/desk_lamp.py").read_text()
+    assert all(line in source for line in shown.splitlines())
+
+
+@pytest.mark.parametrize("document", ["README.md", "CONTRIBUTING.md", *(f"docs/{f.name}" for f in (ROOT / "docs").glob("*.md"))])
+def test_links_lead_somewhere(document):
+    text = (ROOT / document).read_text()
+    for target, anchor in re.findall(r"\]\((?!https?:)([^)#]*)(?:#([^)]*))?\)", text):
+        file = (ROOT / document).parent / target if target else ROOT / document
+        assert file.exists(), target
+        if anchor:
+            headings = {re.sub(r"[^a-z0-9 -]", "", h.lower()).replace(" ", "-") for h in re.findall(r"^#+ (.*)$", file.read_text(), re.M)}
+            assert anchor in headings
+
+
+def test_documented_options_exist(capsys):
+    text = "".join((ROOT / f).read_text() for f in ("README.md", "docs/checking.md", "docs/output.md", "docs/importing.md", "docs/writing-automations.md"))
+    helps = ""
+    for command in ("synth", "diff", "validate", "context", "ls", "import"):
+        with pytest.raises(SystemExit):
+            cli.main([command, "--help"])
+        helps += capsys.readouterr().out
+    for option in set(re.findall(r"(?<![\w-])--[a-z][a-z-]+", text)) - {"--cached", "--exit-code"}:
+        assert option in helps, option

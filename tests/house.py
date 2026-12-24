@@ -4,6 +4,6 @@ from pathlib import Path
 
 import pytest
 
-EXAMPLE = Path(__file__).parent.parent / "examples/furryfox"
+EXAMPLE = Path(__file__).parent.parent / "private/house"
 ORIGINAL = EXAMPLE / "automations.original.yaml"
 needs_house = pytest.mark.skipif(not ORIGINAL.exists(), reason="needs the private house example")

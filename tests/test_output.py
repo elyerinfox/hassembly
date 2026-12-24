@@ -84,20 +84,20 @@ def test_a_mistake_is_reported_at_the_users_line(app, tmp_path, capsys):
 
 
 def test_renames_clean_up_but_spare_other_files(app, capsys):
-    out = app(One="automations/ely/one.yaml", Two="automations/ely/two.yaml")
+    out = app(One="automations/kim/one.yaml", Two="automations/kim/two.yaml")
     assert cli.main(["synth"]) == 0
-    (out / "automations/ely/mine.yaml").write_text("alias: hand written\n")
-    (out / "automations/ely/notes.txt").write_text("keep")
-    for other in ("automations/top.yaml", "automations/sam/a.yaml", "automations/ely/below/b.yaml"):  # another app's output
+    (out / "automations/kim/mine.yaml").write_text("alias: hand written\n")
+    (out / "automations/kim/notes.txt").write_text("keep")
+    for other in ("automations/top.yaml", "automations/sam/a.yaml", "automations/kim/below/b.yaml"):  # another app's output
         yamlio.write(out / other, yamlio.HEADER + "alias: x\n")
-    app(One="automations/ely/uno.yaml")
+    app(One="automations/kim/uno.yaml")
     capsys.readouterr()
     assert cli.main(["synth"]) == 0
     assert sorted(str(f.relative_to(out / "automations")) for f in out.rglob("*") if f.is_file()) == [
-        "ely/below/b.yaml", "ely/mine.yaml", "ely/notes.txt", "ely/uno.yaml", "sam/a.yaml", "top.yaml"]
+        "kim/below/b.yaml", "kim/mine.yaml", "kim/notes.txt", "kim/uno.yaml", "sam/a.yaml", "top.yaml"]
     said = capsys.readouterr().out
-    assert "removed automations/ely/one.yaml" in said and "removed automations/ely/two.yaml" in said
-    assert "left alone: automations/ely/mine.yaml" in said and "left alone: automations/sam/a.yaml" in said
+    assert "removed automations/kim/one.yaml" in said and "removed automations/kim/two.yaml" in said
+    assert "left alone: automations/kim/mine.yaml" in said and "left alone: automations/sam/a.yaml" in said
 
 
 def test_never_overwrites_a_foreign_file(app):

@@ -15,12 +15,12 @@ from pathlib import Path
 
 from pydantic.errors import PydanticUserError
 
-from . import yamlio
+from . import container, yamlio
 from .core import INTERNAL, App, Drift, SynthError, Synthesized
 from .hass import Client, HassError, Snapshot
 from .importer import generate
 from .parity import compare_files
-from .validate import device_ids, validate
+from .validate import check_ids, device_ids, validate
 
 
 class UsageError(Exception):
@@ -104,30 +104,41 @@ def check(args: argparse.Namespace) -> int:
         items = [Synthesized(c, {}) for c in yamlio.load(args.yaml)]
     else:
         items = _app(args.app).synth()
-    if args.offline:
-        snapshot = Snapshot.load(Path(args.context))
-        age = (time.time() - snapshot.taken_at) / 86400
-        print(f"using {args.context}, taken {age:.1f} days ago (skips Home Assistant's own schema check)", file=sys.stderr)
-        findings = validate(snapshot, items)
+    findings = check_ids(items, [c for path in args.beside for c in yamlio.load(path)])
+    if args.offline or args.static:
+        snapshot, basis = None, "without knowing your entities"
+        if args.offline:
+            snapshot = Snapshot.load(Path(args.context))
+            age = (time.time() - snapshot.taken_at) / 86400
+            basis = f"a snapshot of Home Assistant {snapshot.version}, {age:.1f} days old"
+        if args.container:
+            with container.running(version=args.container) as (url, token, _), Client(url, token) as client:
+                findings += validate(snapshot, items, client, empty=True)
+            basis += f", and an empty Home Assistant {args.container}"
+        else:
+            findings += validate(snapshot, items)
     else:
+        if args.container:
+            raise UsageError("--container goes with --offline or --static")
         with _client() as client:
             snapshot = Snapshot.fetch(client, device_ids(i.config for i in items))
-            findings = validate(snapshot, items, client)
+            findings += validate(snapshot, items, client)
+        basis = f"Home Assistant {snapshot.version}"
     demoted = set(args.warn)
     levels = [("warning" if f.code in demoted else f.level, f) for f in findings]
     for level, finding in sorted(levels, key=lambda lf: lf[0]):
         print(str(finding).replace(f": {finding.level} [", f": {level} [", 1))
     errors, warnings = (sum(level == wanted for level, _ in levels) for wanted in ("error", "warning"))
-    print(f"{len(items)} automations against Home Assistant {snapshot.version}: {errors} errors, {warnings} warnings")
+    print(f"{len(items)} automations against {basis}: {errors} errors, {warnings} warnings")
     return 1 if errors or (args.strict and warnings) else 0
 
 
 def context(args: argparse.Namespace) -> int:
-    ids: set[str] = set()
-    if Path(args.app).is_file():
-        ids = device_ids(i.config for i in _app(args.app).synth())
+    configs = [i.config for i in _app(args.app).synth()] if args.used_only or Path(args.app).is_file() else []
     with _client() as client:
-        snapshot = Snapshot.fetch(client, ids)
+        snapshot = Snapshot.fetch(client, device_ids(configs))
+    if args.used_only:
+        snapshot = snapshot.only(configs)
     snapshot.save(Path(args.context))
     print(f"{args.context}: {len(snapshot.states)} entities, {len(snapshot.devices)} devices, Home Assistant {snapshot.version}")
     return 0
@@ -196,12 +207,20 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_argument("against", help="the automations.yaml, or directory of automations, to compare with")
     sub = command("validate", check, "Check against a live Home Assistant (HASS_URL, HASS_TOKEN); never changes it")
     sub.add_argument("--yaml", help="check this YAML file or directory instead of the app")
-    sub.add_argument("--offline", action="store_true", help="use the snapshot from `hassembly context`")
+    how = sub.add_mutually_exclusive_group()
+    how.add_argument("--offline", action="store_true", help="use the snapshot from `hassembly context`")
+    how.add_argument("--static", action="store_true", help="only what needs no Home Assistant; entities are not checked")
+    sub.add_argument("--container", nargs="?", const=container.VERSION, metavar="VERSION",
+                     help="with --offline or --static: also apply the rules of an empty Home Assistant, started in Docker "
+                          f"(default: {container.VERSION})")
+    sub.add_argument("--beside", action="append", default=[], metavar="FILE",
+                     help="other automations Home Assistant loads too; no id may be in both")
     sub.add_argument("--context", default="hass.context.json")
     sub.add_argument("--warn", action="append", default=[], metavar="CODE", help="treat this error code as a warning")
     sub.add_argument("--strict", action="store_true", help="fail on warnings too")
     sub = command("context", context, "Save a snapshot of Home Assistant for offline validation")
     sub.add_argument("--context", default="hass.context.json")
+    sub.add_argument("--used-only", action="store_true", help="leave out everything the app does not refer to, so it can be committed")
     command("ls", ls, "List each automation's filepath, id and alias")
     sub = command("import", migrate, "Generate Python from existing automations", app=False)
     sub.add_argument("yaml", help="automations.yaml, or a directory of automations")

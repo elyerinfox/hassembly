@@ -99,13 +99,13 @@ def test_one_file_per_automation_named_after_its_alias():
     configs = [{"id": id, "alias": alias, "triggers": [], "actions": []} for id, alias in
                (("1", "TV: Off!"), ("2", "tv off"), ("3", "Secrets"), ("4", "💧"), ("5", "../../etc"), ("6", "Light"), ("7", "7am"),
                 ("8", "Entities"))]
-    files = generate(configs, groups={"den": ["1"]}, directory="automations/ely").files
+    files = generate(configs, groups={"den": ["1"]}, directory="automations/kim").files
     paths = {name: re.search(r'filepath = "(.*)"', text)[1] for name, text in files.items() if "filepath" in text}
     assert paths == {
-        "home/den/tv_off.py": "automations/ely/den/tv_off.yaml", "home/tv_off.py": "automations/ely/tv_off.yaml",
-        "home/secrets_2.py": "automations/ely/secrets_2.yaml", "home/_4.py": "automations/ely/4.yaml",
-        "home/etc.py": "automations/ely/etc.yaml", "home/light.py": "automations/ely/light.yaml",
-        "home/_7am.py": "automations/ely/7am.yaml", "home/entities_2.py": "automations/ely/entities_2.yaml"}
+        "home/den/tv_off.py": "automations/kim/den/tv_off.yaml", "home/tv_off.py": "automations/kim/tv_off.yaml",
+        "home/secrets_2.py": "automations/kim/secrets_2.yaml", "home/_4.py": "automations/kim/4.yaml",
+        "home/etc.py": "automations/kim/etc.yaml", "home/light.py": "automations/kim/light.yaml",
+        "home/_7am.py": "automations/kim/7am.yaml", "home/entities_2.py": "automations/kim/entities_2.yaml"}
     assert "class LightAutomation(Automation)" in files["home/light.py"]  # must not hide the Light entity class
 
 

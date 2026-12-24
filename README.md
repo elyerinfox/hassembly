@@ -1,173 +1,87 @@
 # Hassembly
 
-Write Home Assistant automations in Python, synthesize one YAML file per automation, and check them against your live
-instance before they ship.
-
-**Writing automations? Start with the [guide](docs/writing-automations.md).** The rules in short: one automation per Python
-file, as a subclass of `Automation` that names its own output `filepath`.
-
-Hassembly only writes files: copying them to Home Assistant and reloading automations is left to you.
-
-## Start
-
-```bash
-python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
-```
-
-```
-app.py
-home/__init__.py             empty
-home/entities.py             the lights, sensors and remotes you have
-home/hall_motion_light.py    one automation
-```
+Write [Home Assistant](https://www.home-assistant.io) automations in Python. Hassembly turns them into ordinary automation
+YAML, one file each, and checks them against your Home Assistant before they get there.
 
 ```python
-# app.py
-from hassembly import App
-
-App().discover("home")
-```
-
-```python
-# home/hall_motion_light.py
-from datetime import timedelta
-
-from hassembly import Automation, actions as do, conditions as when, triggers as on
-
-from home.entities import LAMP, MOTION
-
-
-class HallMotionLight(Automation):
-    id = "hall_motion_light"
-    filepath = "automations/hall_motion_light.yaml"
-    alias = "Hall motion light"
+class DeskLamp(Automation):
+    id = "office_desk_lamp"
+    filepath = "automations/office/desk_lamp.yaml"
+    alias = "Office desk lamp"
     triggers = [
-        on.state(MOTION, to="on", id="motion"),
-        on.state(MOTION, to="off", for_=timedelta(minutes=3), id="quiet"),
+        on.state(MOTION, to="on", id="arrived"),
+        on.state(MOTION, to="off", for_=timedelta(minutes=3), id="left"),
     ]
     actions = [
         do.choose(
-            do.case(when.triggered_by("motion") & when.sun(after="sunset"), [LAMP.turn_on(brightness_pct=60)]),
-            do.case(when.triggered_by("quiet"), [LAMP.turn_off(transition=1)]),
+            do.case(when.triggered_by("arrived") & when.sun(after="sunset"), [DESK_LAMP.turn_on(brightness_pct=60)]),
+            do.case(when.triggered_by("left"), [DESK_LAMP.turn_off(transition=2)]),
         ),
     ]
-    mode = "restart"
 ```
 
-`hassembly synth` writes `hass.out/automations/hall_motion_light.yaml`.
+- **Typed.** A misspelt option or a wrong type is an error at your own file and line, not a surprise at night.
+- **No template strings.** `POWER.state.as_float(0) > 50` becomes the Jinja that Home Assistant needs.
+- **Checked against your home.** Does the entity exist? Does that lamp do colour? Is that a mode this heater has?
+- **Works with what you have.** It [imports existing YAML](docs/importing.md) and proves that the result is equivalent.
+- **Nothing to run.** Home Assistant only sees YAML; there is no add-on or integration to install.
 
-## Commands
+## Install
 
-| Command | What it does |
-|---|---|
-| `hassembly synth [-o DIR]` | write the YAML; `-o` is the directory the filepaths are relative to (default `hass.out`) |
-| `hassembly diff FILE_OR_DIR` | compare with existing YAML; exits 1 on any difference |
-| `hassembly validate` | check against your Home Assistant |
-| `hassembly context` | save a snapshot of Home Assistant, for `validate --offline` |
-| `hassembly ls` | list each automation's filepath, id and alias |
-| `hassembly import FILE_OR_DIR -o DIR` | generate Python from existing YAML |
+Hassembly needs Python 3.11 or later. It is not on PyPI yet:
 
-All but `import` take `--app path/to/app.py` (default `app.py`). `hassembly COMMAND --help` lists every option.
-
-## Output
-
-Load the directory your filepaths are in from `configuration.yaml`:
-
-```yaml
-automation: !include_dir_list automations/
+```bash
+pip install git+https://github.com/elyerinfox/hassembly
 ```
 
-This replaces `automation: !include automations.yaml`. To keep making other automations in the Home Assistant UI, which
-only edits `automations.yaml`, load both under different labels, and take the ported ones out of `automations.yaml` so
-that none is loaded twice:
+## Get started
+
+Already have automations? Turn them into Python:
+
+```bash
+hassembly import automations.yaml
+```
+
+Starting fresh? Copy [`examples/office`](examples/office), which looks like this:
+
+```
+app.py                   App().discover("office")
+entities.py              the lights, sensors and remotes you have
+office/__init__.py       empty
+office/desk_lamp.py      one automation per file
+office/heater_guard.py
+```
+
+Then write the YAML into your Home Assistant configuration directory:
+
+```bash
+hassembly synth -o /path/to/config
+```
+
+and have `configuration.yaml` load it, next to the automations you keep making in the UI:
 
 ```yaml
 automation: !include automations.yaml
 automation python: !include_dir_list automations/
 ```
 
-When an automation is renamed or removed, the next `synth` deletes its old file from the directories it still writes to.
-It only deletes or overwrites files that carry its own header. If nothing is written to a directory any more, what is
-left there is listed rather than deleted, because it could belong to someone else's app: delete it yourself.
+## Commands
 
-When a file was changed by something other than `synth`, the next `synth` stops and shows the difference. Each automation can
-choose to [overwrite or keep](docs/writing-automations.md#lifecycle) such changes instead.
+| Command | What it does |
+|---|---|
+| `hassembly synth` | write the YAML |
+| `hassembly diff FILE_OR_DIR` | compare with existing YAML; exits 1 on any difference |
+| `hassembly validate` | check against your Home Assistant; it only reads |
+| `hassembly context` | save a snapshot of Home Assistant, to validate without access to it |
+| `hassembly ls` | list each automation's filepath, id and alias |
+| `hassembly import FILE_OR_DIR` | generate Python from existing YAML |
 
-`synth --single-file automations.yaml` writes one file with all automations instead.
+All but `import` take `--app path/to/app.py` (default `app.py`). `hassembly COMMAND --help` lists every option.
 
-To check or change every automation in one place, give the app an object with a `visit(automation)` method:
-`app.add_aspect(...)` runs it on each of them before anything is written.
+## Documentation
 
-## Reverse-engineer existing YAML
-
-```bash
-hassembly import automations.yaml -o my-home
-```
-
-This writes `app.py` and a `home` package: `entities.py`, plus one Python file per automation. `--groups` sorts them into
-folders by room, `--device-names` names devices (both take small JSON files), and `--directory automations/me` sets where
-the generated filepaths point.
-
-Before writing anything, the importer runs the generated code and compares the result with your YAML. Anything the typed
-API cannot express exactly (blueprints, unusual triggers) is kept as `raw(...)` and listed. Templates become
-[Python expressions](docs/writing-automations.md#expressions-instead-of-templates); those with statements such as
-`{% set %}` stay strings.
-
-`hassembly diff automations.yaml` makes the same comparison at any time, against a file or a directory, and exits 1 on any
-difference. The order of the automations themselves does not count. It is strict about
-values, types, list order and the order of `variables`. It ignores mapping order elsewhere, and three renames that Home
-Assistant itself makes on load: `platform` to `trigger`, `service` to `action`, and singular top-level keys to plural.
-Templates count as equal if they parse to the same expression, so only spacing
-and redundant parentheses inside the braces may differ; a span may be written `00:03:00` or `minutes: 3`. `diff` says how many differ like that. YAML comments and anchors are not preserved.
-
-## Validate against Home Assistant
-
-Create a long-lived access token on your Home Assistant profile page, then:
-
-```bash
-export HASS_URL=http://homeassistant.local:8123 HASS_TOKEN=...
-hassembly validate
-```
-
-It only reads; it never performs an action. `--yaml automations.yaml` checks a plain YAML file instead of the app.
-Findings point at the Python line:
-
-```
-home/pantry_light.py:14: error [unsupported-field] light.pantry does not support rgb_color (color modes: brightness)
-```
-
-What it checks, all from what your instance reports about itself:
-
-- entities, devices, areas, floors and labels exist and are enabled, including those named inside templates
-- actions exist, with their required fields, and the target is of the right domain
-- each targeted entity supports the action and every field: color modes, transitions, effects, HVAC modes, min/max values
-- device triggers and actions are ones the device offers
-- a `state` trigger or condition names a state the entity can have; `numeric_state` watches a number
-- `condition: trigger` ids exist
-- everything passes Home Assistant's own trigger, condition and action schemas
-
-The last one alone is not enough: Home Assistant accepts a trigger on an entity that does not exist.
-
-What it cannot check: values computed by templates, states a sensor may take but does not declare, and whether an action
-will succeed at the moment it runs. Fields an integration accepts without documenting are warnings, not errors.
-
-Use `--warn CODE` to demote a code, `--strict` to fail on warnings, and `suppress = {code: reason}` on the class for one exception.
-For CI, save a snapshot with `hassembly context` and run `hassembly validate --offline`; that skips Home Assistant's own
-schema check. The snapshot describes your home, so it is git-ignored by default.
-
-## Secrets
-
-`Secret("name")` renders `!secret name`, wherever a value is accepted: `on.webhook(Secret("door_webhook"))`.
-
-## Tests
-
-```bash
-.venv/bin/pytest
-```
-
-```bash
-.venv/bin/pytest -m hass
-```
-
-The second boots a disposable Home Assistant in Docker. Tests against a real house's 72 automations are skipped unless
-that house's files are in `examples/`; they are private and not in this repository.
+- [Writing automations](docs/writing-automations.md): the rules, the building blocks, expressions, and settings for restarts
+- [The YAML it writes](docs/output.md): loading it, cleaning up, and what happens when someone edits it
+- [Checking automations](docs/checking.md): against your Home Assistant, or in a pull request
+- [Importing existing automations](docs/importing.md)
+- [Contributing](CONTRIBUTING.md)

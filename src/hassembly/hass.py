@@ -6,7 +6,9 @@ Only reads. Nothing in this module performs an action or changes configuration.
 from __future__ import annotations
 
 import json
+import re
 import time
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -15,8 +17,8 @@ from websockets.exceptions import WebSocketException
 from websockets.sync.client import connect
 
 SCHEMA = 1
-# Attributes that carry access tokens or change constantly; never written to the snapshot.
-_DROP = {"access_token", "entity_picture", "entity_picture_local", "media_image_url"}
+# Attributes that carry access tokens, tell where people are, or change constantly; never written to the snapshot.
+_DROP = {"access_token", "entity_picture", "entity_picture_local", "media_image_url", "latitude", "longitude", "gps_accuracy"}
 
 
 class HassError(Exception):
@@ -78,6 +80,8 @@ class Snapshot(BaseModel):
 
     version: str
     taken_at: float
+    partial: bool = False
+    """Holds only what the app used when it was taken."""
     states: dict[str, dict[str, Any]]
     entities: dict[str, dict[str, Any]]
     devices: dict[str, dict[str, Any]]
@@ -110,6 +114,28 @@ class Snapshot(BaseModel):
             snapshot.device_triggers[id] = client.command("device_automation/trigger/list", device_id=id)
             snapshot.device_actions[id] = client.command("device_automation/action/list", device_id=id)
         return snapshot
+
+    def only(self, configs: Iterable[dict[str, Any]]) -> Snapshot:
+        """Just what these automations refer to, so that the snapshot can be shared without describing the whole home."""
+        text = json.dumps(list(configs), default=str)
+        words = set(re.findall(r"[a-z0-9_]+\.[a-z0-9_]+|[A-Za-z0-9_-]+", text))
+        named = {e for e, entry in self.entities.items() if e in words or entry["id"] in words} | (self.states.keys() & words)
+        devices = {d for d in self.devices if d in words}
+        areas, floors, labels = ({i for i in kind if i in words} for kind in (self.areas, self.floors, self.labels))
+
+        def reached(entry: dict[str, Any]) -> bool:
+            device = self.devices.get(entry["device_id"] or "", {})
+            return (entry["device_id"] in devices or (entry["area_id"] or device.get("area_id")) in areas
+                    or bool(labels & {*(entry["labels"] or ()), *(device.get("labels") or ())}))
+
+        named |= {e for e, entry in self.entities.items() if reached(entry)}
+        devices |= {self.entities[e]["device_id"] for e in named & self.entities.keys()} & self.devices.keys()
+        pick = lambda source, keys: {k: v for k, v in source.items() if k in keys}  # noqa: E731
+        services = {domain: pick(all, {s for s in all if f"{domain}.{s}" in words}) for domain, all in self.services.items()}
+        return self.model_copy(update={
+            "partial": True, "states": pick(self.states, named), "entities": pick(self.entities, named),
+            "devices": pick(self.devices, devices), "areas": pick(self.areas, areas), "floors": pick(self.floors, floors),
+            "labels": pick(self.labels, labels), "services": {d: s for d, s in services.items() if s}})
 
     def save(self, path: Path) -> None:
         from .yamlio import write

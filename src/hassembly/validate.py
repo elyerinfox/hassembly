@@ -17,7 +17,7 @@ from jinja2 import nodes
 from pydantic.dataclasses import dataclass
 
 from .core import Secret, Source, Synthesized
-from .entities import ENTITY_ID
+from .entities import DOMAIN_CLASSES, ENTITY_ID
 from .hass import Client, Snapshot
 from .parity import is_template, normalize, parse, walk
 
@@ -110,7 +110,9 @@ class Validator:
         self.hass, self.automations = snapshot, automations
         self.known = snapshot.states.keys() | snapshot.entities.keys()
         self.by_registry_id = {e["id"]: name for name, e in snapshot.entities.items()}
-        self.domains = {e.split(".")[0] for e in self.known}
+        self.domains = {e.split(".")[0] for e in self.known} | (DOMAIN_CLASSES.keys() if snapshot.partial else set())
+        self.missing = "is not in the snapshot; if it is new, take a new one with `hassembly context`" if snapshot.partial \
+            else "does not exist"
         self.findings: list[Finding] = []
         # Scenes made on the fly by scene.create exist only once the automation has run.
         self.created = {
@@ -165,7 +167,7 @@ class Validator:
             return None
         domain = entity_id.split(".")[0]
         pool = [e for e in self.known if e.startswith(f"{domain}.")] or self.known
-        self.add("error", "unknown-entity", f"{entity_id} does not exist{self._suggest(entity_id, pool)}", path)
+        self.add("error", "unknown-entity", f"{entity_id} {self.missing}{self._suggest(entity_id, pool)}", path)
         return None
 
     def _device(self, device_id: Any, path: PathT) -> bool:
@@ -173,7 +175,7 @@ class Validator:
             return False
         device = self.hass.devices.get(device_id)
         if device is None:
-            self.add("error", "unknown-device", f"device {device_id} does not exist", path)
+            self.add("error", "unknown-device", f"device {device_id} {self.missing}", path)
         elif device["disabled_by"]:
             self.add("error", "device-disabled", f"device {self.hass.device_name(device_id)} is disabled", path)
         return device is not None
@@ -195,7 +197,7 @@ class Validator:
             for kind, known in (("area", self.hass.areas), ("floor", self.hass.floors), ("label", self.hass.labels)):
                 for value in _list(target.get(f"{kind}_id")):
                     if isinstance(value, str) and not is_template(value) and value not in known:
-                        self.add("error", f"unknown-{kind}", f"{kind} {value} does not exist{self._suggest(value, known)}",
+                        self.add("error", f"unknown-{kind}", f"{kind} {value} {self.missing}{self._suggest(value, known)}",
                                  (*path, "target", f"{kind}_id"))
 
     def _template(self, text: str, path: PathT) -> None:
@@ -298,7 +300,7 @@ class Validator:
         spec = self.hass.services.get(domain, {}).get(service)
         if spec is None:
             known = [f"{d}.{s}" for d, all in self.hass.services.items() for s in all]
-            self.add("error", "unknown-action", f"action {name} does not exist{self._suggest(name, known)}", path)
+            self.add("error", "unknown-action", f"action {name} {self.missing}{self._suggest(name, known)}", path)
             return
         data = node.get("data")
         if data is not None and not isinstance(data, dict):
@@ -446,8 +448,49 @@ def _plain(value: Any) -> Any:
     return value
 
 
-def check_with_hass(client: Client, automations: list[Synthesized]) -> list[Finding]:
-    """Have Home Assistant parse every trigger, condition and action with its own schemas."""
+class StaticValidator(Validator):
+    """The checks that need no Home Assistant: nothing is known about entities except what their domain allows."""
+
+    def __init__(self, automations: list[Synthesized]):
+        nothing: dict[str, Any] = {}
+        super().__init__(Snapshot(version="none", taken_at=0, states=nothing, entities=nothing, devices=nothing, areas=nothing,
+                                  floors=nothing, labels=nothing, services=nothing), automations)
+
+    def _entity(self, entity_id: Any, path: PathT) -> str | None:
+        return None
+
+    def _references(self, node: dict[str, Any], path: PathT) -> None:
+        pass
+
+    def _action(self, node: dict[str, Any], path: PathT) -> None:
+        pass
+
+    def _watched(self, node: dict[str, Any], path: PathT, kind: Any, keys: tuple[str, ...]) -> None:
+        if kind != "state" or node.get("attribute"):
+            return
+        for entity_id in _list(node.get("entity_id")):
+            allowed = _STATES.get(str(entity_id).split(".")[0], ())
+            for key in keys:
+                for value in _list(node.get(key)):
+                    if allowed and isinstance(value, str) and not is_template(value) and value not in {*allowed, *_NOT_READY}:
+                        self.add("error", "impossible-state",
+                                 f"{entity_id} is never {value!r}; it can be {', '.join(sorted(allowed))}", (*path, key))
+
+
+def check_ids(automations: list[Synthesized], beside: Iterable[dict[str, Any]]) -> list[Finding]:
+    """Home Assistant ignores the second automation with an id, so none may also be in the other files it loads."""
+    taken = {str(config["id"]): config.get("alias", "") for config in beside if "id" in config}
+    return [Finding("error", "duplicate-id", f"id {item.config['id']!r} is also that of {taken[str(item.config['id'])]!r} in another "
+                    "file, and Home Assistant would load only one", str(item.config.get("alias") or item.config["id"]), ("id",),
+                    item.source_of(("id",)))
+            for item in automations if str(item.config.get("id")) in taken]
+
+
+def check_with_hass(client: Client, automations: list[Synthesized], *, empty: bool = False) -> list[Finding]:
+    """Have Home Assistant parse every trigger, condition and action with its own schemas.
+
+    `empty` if it is not the real one, but one that knows none of the devices.
+    """
     findings = []
     for item in automations:
         config = normalize(item.config)[0]
@@ -459,17 +502,21 @@ def check_with_hass(client: Client, automations: list[Synthesized]) -> list[Find
                 continue
             for error in result.get("errors") or [{"message": result["error"], "path": []}]:
                 path = (part, *error["path"])
+                if empty and error["message"].startswith("Unknown device"):
+                    continue
                 if "hass-config" not in (item.suppressed or {}):
                     findings.append(Finding("error", "hass-config", error["message"],
                                             str(config.get("alias") or config.get("id")), path, item.source_of(path)))
     return findings
 
 
-def validate(snapshot: Snapshot, automations: list[Synthesized], client: Client | None = None) -> list[Finding]:
-    findings = Validator(snapshot, automations).run()
+def validate(snapshot: Snapshot | None, automations: list[Synthesized], client: Client | None = None, *,
+             empty: bool = False) -> list[Finding]:
+    """Without a snapshot, only what can be told from the automations themselves. `empty`: see `check_with_hass`."""
+    findings = (Validator(snapshot, automations) if snapshot else StaticValidator(automations)).run()
     if client:
         # Drop Home Assistant's version of something already reported more precisely at the same spot.
         reported = {(f.automation, f.path[: len(f.path) - 1]) for f in findings if f.level == "error"} | {
             (f.automation, f.path) for f in findings if f.level == "error"}
-        findings += [f for f in check_with_hass(client, automations) if (f.automation, f.path) not in reported]
+        findings += [f for f in check_with_hass(client, automations, empty=empty) if (f.automation, f.path) not in reported]
     return findings

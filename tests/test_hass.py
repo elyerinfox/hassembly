@@ -7,9 +7,8 @@ from pathlib import Path
 
 import pytest
 
-import hass_server
 from hassembly import (
-    Automation, Climate, Entity, InputBoolean, InputNumber, Light, Startup, ZhaRemote, actions as do, cli,
+    Automation, Climate, Entity, InputBoolean, InputNumber, Light, Startup, ZhaRemote, actions as do, cli, container,
     conditions as when, expressions as ex, triggers as on, yamlio,
 )
 from hassembly.core import resolve
@@ -18,6 +17,23 @@ from hassembly.validate import validate
 from house import EXAMPLE, needs_house
 
 pytestmark = pytest.mark.hass
+EXTRA = """input_boolean:
+  party_mode:
+input_number:
+  target:
+    min: 0
+    max: 50
+input_select:
+  scene_mode:
+    options: [day, night]
+template:
+  - light:
+      - name: White Only
+        unique_id: white_only
+        turn_on: []
+        turn_off: []
+        set_level: []
+"""
 HERE = Path(__file__).parent
 
 BED, CEILING, WHITE = Light("bed_light"), Light("ceiling_lights"), Light("white_only")
@@ -27,8 +43,8 @@ PARTY = InputBoolean("party_mode")
 
 @pytest.fixture(scope="module")
 def server():
-    with hass_server.running() as (url, token, container):
-        yield url, token, container
+    with container.running(lines=EXTRA) as (url, token, id):
+        yield url, token, id
 
 
 @pytest.fixture(scope="module")
@@ -85,7 +101,7 @@ def test_home_assistant_itself_parses_the_example_identically(tmp_path):
     assert cli.main(["synth", "--app", str(EXAMPLE / "app.py"), "-o", str(tmp_path)]) == 0
     run = subprocess.run(
         ["docker", "run", "--rm", "--entrypoint", "python3", "-v", f"{HERE / 'ha_parse.py'}:/x/ha_parse.py:ro",
-         "-v", f"{EXAMPLE}:/example:ro", "-v", f"{tmp_path}:/out:ro", hass_server.IMAGE,
+         "-v", f"{EXAMPLE}:/example:ro", "-v", f"{tmp_path}:/out:ro", f"{container.IMAGE}:{container.VERSION}",
          "/x/ha_parse.py", "/example/automations.original.yaml", "/out/automations"], capture_output=True, text=True)
     assert "72 automations parse identically" in run.stdout, run.stderr
 
@@ -94,7 +110,7 @@ def test_home_assistant_itself_parses_the_example_identically(tmp_path):
 def test_home_assistant_starts_with_the_individual_files(tmp_path):
     assert cli.main(["synth", "--app", str(EXAMPLE / "app.py"), "-o", str(tmp_path)]) == 0
     ids = {a["id"] for a in yamlio.load(EXAMPLE / "automations.original.yaml")}
-    with hass_server.running(tmp_path, "automation: !include_dir_list automations/\n") as (url, token, _), Client(url, token) as client:
+    with container.running(tmp_path, "automation: !include_dir_list automations/\n") as (url, token, _), Client(url, token) as client:
         states = Snapshot.fetch(client).states
         assert {s["attributes"]["id"] for e, s in states.items() if e.startswith("automation.")} == ids
 
@@ -103,13 +119,14 @@ def test_home_assistant_starts_with_the_individual_files(tmp_path):
 def test_one_persons_folder_loads_beside_the_shared_file(tmp_path):
     """One person's four come from their own folder, everyone else's stay in automations.yaml."""
     assert cli.main(["synth", "--app", str(EXAMPLE / "ely_app.py"), "-o", str(tmp_path)]) == 0
-    ely = {a["id"] for a in yamlio.load(tmp_path / "automations/ely")}
+    [folder] = (tmp_path / "automations").iterdir()
+    kim = {a["id"] for a in yamlio.load(folder)}
     original = yamlio.load(EXAMPLE / "automations.original.yaml")
-    assert len(ely) == len(yamlio.yaml_files(tmp_path / "automations")) == 4
-    (tmp_path / "automations.yaml").write_text(yamlio.dump([a for a in original if a["id"] not in ely]))
+    assert len(kim) == len(yamlio.yaml_files(tmp_path / "automations")) == 4
+    (tmp_path / "automations.yaml").write_text(yamlio.dump([a for a in original if a["id"] not in kim]))
     lines = "".join(f"{line}\n" for line in (EXAMPLE / "configuration.yaml").read_text().splitlines()
                     if line.startswith("automation"))
-    with hass_server.running(tmp_path, lines) as (url, token, _), Client(url, token) as client:
+    with container.running(tmp_path, lines) as (url, token, _), Client(url, token) as client:
         ids = [s["attributes"]["id"] for e, s in Snapshot.fetch(client).states.items() if e.startswith("automation.")]
     assert sorted(ids) == sorted(a["id"] for a in original)
 
@@ -192,7 +209,7 @@ def test_startup_policy_across_a_restart(tmp_path):
     yamlio.write_tree(tmp_path, [Automation(
         id=id, filepath=f"automations/{id}.yaml", alias=id, triggers=[on.homeassistant("start")], actions=[], startup=startup,
     ).synth() for id, startup in wanted.items()])
-    with hass_server.running(tmp_path, "automation: !include_dir_list automations/\n") as (url, token, _):
+    with container.running(tmp_path, "automation: !include_dir_list automations/\n") as (url, token, _):
         def on_now():
             with Client(url, token) as client:
                 assert client.command("get_config")["state"] == "RUNNING"
@@ -219,3 +236,15 @@ def test_startup_policy_across_a_restart(tmp_path):
                 assert time.monotonic() < deadline
                 time.sleep(1)
         assert after == {"last_on", "always_on"}
+
+
+def test_container_applies_home_assistants_rules(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "app.py").write_text(
+        "from hassembly import App, Automation, Light, ZhaRemote, actions as do, triggers as on\n"
+        "class A(Automation):\n    id = 'a'\n    filepath = 'a.yaml'\n    alias = 'A'\n"
+        "    triggers = [ZhaRemote('0' * 32).short_press('on'), on.purpose('light.turned_on', Light('mine'))]\n"
+        "    actions = [Light('mine').turn_on(), do.delay('soon')]\nApp().add(A)\n")
+    assert cli.main(["validate", "--static", "--container"]) == 1
+    out = capsys.readouterr().out
+    assert "app.py:7: error [hass-config]" in out and out.count("error [") == 1  # devices of the real house are not held against it

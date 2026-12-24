@@ -5,4 +5,4 @@ __pycache__/
 hass.out/
 hass.context.json
 .env
-/examples/
+/private/
